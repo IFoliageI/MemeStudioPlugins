@@ -1,32 +1,24 @@
-# MemeStudioPlugins — MemeStudio 插件开发模板与官方扩展插件集
+# Z-Image 本地绘图插件 (`memestudio.z-image`)
 
-本仓库承载 **MemeStudio**（C ABI v2）的标准插件开发脚手架（`main` 主分支）以及从 `main` 同源派生的全部独立扩展插件分支。
+本插件以原生 C++20 直接托管 `stable-diffusion.cpp` 的 `sd-server.exe` 进程，为 `MemeStudio` 提供基于 **Z-Image** 与 **Z-Image-Turbo** 的本地离线文生图与图生图（`init_image` + `strength`）能力，无需 Python 运行时。
 
-> **职责边界说明**：核心创作工作流（**表情角色替换**、**提示词生图**、**局部精修与提示词修图**）已原生内置于 `MemeStudio` 主程序与 `MemeStudioEngine.dll` 中，开箱即用；本仓库专注于提供可按需选装的批处理矩阵、外部超分滤镜、多渠道网关、本地推理引擎与自动化桥接插件。
+## 所需模型组件
 
-## 分支导航
+根据 [stable-diffusion.cpp Z-Image 官方文档](https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/z_image.md)，Z-Image 需要以下 3 个组件（无需 `mmproj` 视觉投影文件）：
 
-| 分支名称 | 插件 ID | 功能定位 |
-| :--- | :--- | :--- |
-| **`main`** *(开发模板基线)* | `memestudio.example` | **C ABI v2 插件标准模板与共享 SDK / CMake / CI 基线**（演示实例隔离状态、提示词增强钩子与设置面板） |
-| `plugin-batch-convert` | `memestudio.batch-convert` | 多张源表情 × 多张角色参考图组合批量转换工作台（支持 $X\times 1$、$1\times Y$ 单图多角色及 $X\times Y$ 矩阵生成） |
-| `plugin-waifu2x` | `memestudio.waifu2x` | 调用本地 `waifu2x-ncnn-vulkan` 对输入素材或生成成品执行单进程整批超分放大与降噪 |
-| `plugin-api-parameter-test` | `memestudio.api-parameter-test` | 自动检测目标接口对上传字段、画质、尺寸、格式及流式返回的支持情况并导出脱敏报告 |
-| `plugin-api-load-balancing` | `memestudio.api-load-balancing` | 多接口渠道权重/成本调度、异常自动故障转移与同提示词多渠道横向出图对比 |
-| `plugin-qwen-image` | `memestudio.qwen-image` | 原生托管 `stable-diffusion.cpp` (`sd-server.exe`) 运行本地 GGUF 模型，非破坏性临时接管会话连接 |
-| `plugin-deepseek-harness` | `memestudio.deepseek-harness` | 同账户 SDDL 权限保护的本地命名管道服务，支持操作白名单、日配额管控与客户端扩展包 |
+1. **扩散模型 (`--diffusion-model`)**：`Z-Image-Turbo`（推荐 8 步极速出图，GGUF 或 Safetensors）或 `Z-Image` Base 权重。
+2. **FLUX VAE (`--vae`)**：`ae.safetensors` 或 `ae.sft`。
+3. **文本编码器 (`--llm`)**：`Qwen3-4B`（GGUF 如 `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` 或 `qwen_3_4b.safetensors`）。
 
-## 编译与单测（适用于 `main` 及任意 `plugin-*` 分支）
+## 使用说明
 
-```powershell
-cmake --preset windows-x64
-cmake --build --preset x64-release
-ctest --preset x64-release --output-on-failure
-```
+1. 将 `plugins/z-image/` 放入 `MemeStudio.exe` 同级的 `plugins/` 目录并在 **插件管理** 中启用。
+2. 点击顶部扩展栏 **Z-Image…** 选择本地 `sd-server.exe` 与模型组件路径（支持一键扫描模型目录，自动识别 GGUF / Safetensors / `.sft` 权重与 Turbo 模型）。
+3. 按需选择 **Turbo 8步极速采样**（默认 `8` 步 / `CFG 1.0`；取消勾选则使用自定义步数与 CFG，Z-Image Base 推荐 `20` 步 / `CFG 5.0`）、**低显存 CPU 卸载**（`--offload-to-cpu`，4GB 显存即可运行）及图生图重绘强度（`strength`）。
+4. 点击 **启动引擎并接管**：插件以**非破坏性会话端点**临时接管当前连接（绝不覆盖用户保存的商业 API 地址与密钥）；点击 **停止并释放显存** 即可一键终止 `sd-server.exe` 子进程。
 
-编译产出的纯净插件文件夹位于 `out/build/x64/dist/Release/plugins/<plugin-name>/`，将其复制到 `MemeStudio.exe` 同级的 `plugins/` 目录即可在 **插件管理…** 中勾选启用。
+## 架构与数据隔离保证
 
-## 派生新插件与同步 SDK 更新
-
-- **创建新插件分支**：`git checkout -b plugin-my-feature main`，修改 `plugin.json` 与 `src/` 即可直接复用整套构建、测试底座与双架构 CI。
-- **同步公共 SDK 升级**：在目标插件分支执行 `git merge main`。
+- **零安装目录写入**：所有配置文件（`z-image-config.json`）与运行日志（`sd-server.log`）统一存放在 `%LOCALAPPDATA%\MemeStudio\plugins\memestudio.z-image\`，支持安装在只读 `C:\Program Files\` 目录。
+- **冷启动防死端口**：`session_takeover` 落盘时恒写为 `false`，杜绝冷启动或子进程异常退出时残留不可达的本地端点。
+- **容错模型扫描**：目录内若存在下载未完成或损坏的 `.gguf` 文件，扫描器仅跳过该损坏文件并记录于 `skipped_corrupt_files`，不会中断同目录有效模型的识别。
