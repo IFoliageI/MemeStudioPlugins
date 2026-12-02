@@ -34,6 +34,7 @@ struct QwenLocalConfig {
     double cfgScale = 3.5;
     double vramBudgetGiB = 0.0;
     bool offloadToCpu = false;
+    bool autoRefreshLog = true;
     bool retainLoaded = true;
     bool sessionTakeover = false;
 };
@@ -569,6 +570,7 @@ struct QwenImagePlugin {
             {"cfg_scale", config.cfgScale},
             {"vram_budget_gib", config.vramBudgetGiB},
             {"offload_to_cpu", config.offloadToCpu},
+            {"auto_refresh_log", config.autoRefreshLog},
             {"retain_loaded", config.retainLoaded},
             {"session_takeover", config.sessionTakeover},
             {"running", daemon.isRunning()},
@@ -611,6 +613,7 @@ struct QwenImagePlugin {
         if (j.contains("cfg_scale")) config.cfgScale = std::clamp(j["cfg_scale"].get<double>(), 1.0, 30.0);
         if (j.contains("vram_budget_gib")) config.vramBudgetGiB = std::clamp(j["vram_budget_gib"].get<double>(), 0.0, 256.0);
         if (j.contains("offload_to_cpu") && j["offload_to_cpu"].is_boolean()) config.offloadToCpu = j["offload_to_cpu"].get<bool>();
+        if (j.contains("auto_refresh_log") && j["auto_refresh_log"].is_boolean()) config.autoRefreshLog = j["auto_refresh_log"].get<bool>();
         if (j.contains("retain_loaded") && j["retain_loaded"].is_boolean()) config.retainLoaded = j["retain_loaded"].get<bool>();
         if (j.contains("session_takeover") && j["session_takeover"].is_boolean()) config.sessionTakeover = j["session_takeover"].get<bool>();
 
@@ -991,6 +994,7 @@ struct LocalSdEnginePanel {
     HWND modelDir = nullptr, diffEdit = nullptr, vaeEdit = nullptr, llmEdit = nullptr, mmprojEdit = nullptr;
     HWND portEdit = nullptr, aliasEdit = nullptr, stepsEdit = nullptr, cfgEdit = nullptr;
     HWND turboCheck = nullptr, offloadCheck = nullptr, takeoverCheck = nullptr;
+    HWND autoRefreshCheck = nullptr;
     HWND logBox = nullptr, statusLabel = nullptr, startBtn = nullptr, stopBtn = nullptr, saveBtn = nullptr;
 
     std::thread bgWorker;
@@ -998,6 +1002,7 @@ struct LocalSdEnginePanel {
     std::atomic<bool> cancelRequested{false};
     std::mutex resMutex;
     std::string asyncError;
+    std::string lastRenderedLogText;
 
     ~LocalSdEnginePanel() {
         cancelRequested.store(true, std::memory_order_release);
@@ -1028,10 +1033,11 @@ struct LocalSdEnginePanel {
         IdTakeoverCheck  = 3721,
         IdLogViewer      = 3722,
         IdRefreshLogBtn  = 3723,
-        IdStartSrvBtn    = 3724,
-        IdStopSrvBtn     = 3725,
-        IdSaveCfgBtn     = 3726,
-        IdClosePanelBtn  = 3727
+        IdAutoRefreshChk = 3724,
+        IdStartSrvBtn    = 3725,
+        IdStopSrvBtn     = 3726,
+        IdSaveCfgBtn     = 3727,
+        IdClosePanelBtn  = 3728
     };
 
     Json gatherFormJson(bool forceTakeover = false) const {
@@ -1054,23 +1060,33 @@ struct LocalSdEnginePanel {
             {"cfg_scale", cfg},
             {"turbo", pk::isButtonChecked(turboCheck)},
             {"offload_to_cpu", pk::isButtonChecked(offloadCheck)},
+            {"auto_refresh_log", pk::isButtonChecked(autoRefreshCheck)},
             {"session_takeover", forceTakeover ? true : pk::isButtonChecked(takeoverCheck)}
         };
+    }
+
+    void syncLogTimer() {
+        if (!hwnd) return;
+        if (busy.load(std::memory_order_acquire)) {
+            SetTimer(hwnd, kLogRefreshTimerId, 500, nullptr);
+        } else if (autoRefreshCheck && pk::isButtonChecked(autoRefreshCheck)) {
+            SetTimer(hwnd, kLogRefreshTimerId, 1000, nullptr);
+        } else {
+            KillTimer(hwnd, kLogRefreshTimerId);
+        }
     }
 
     void setBusyUi(bool b, std::string_view busyHint = "") {
         busy.store(b, std::memory_order_release);
         EnableWindow(startBtn, b ? FALSE : TRUE);
         EnableWindow(saveBtn, b ? FALSE : TRUE);
-        if (b) {
-            SetTimer(hwnd, kLogRefreshTimerId, 500, nullptr);
-            if (!busyHint.empty()) pk::setWindowTextUtf8(statusLabel, busyHint);
-        } else {
-            KillTimer(hwnd, kLogRefreshTimerId);
+        if (b && !busyHint.empty()) {
+            pk::setWindowTextUtf8(statusLabel, busyHint);
         }
+        syncLogTimer();
     }
 
-    void refreshStatusAndLog(bool updateStatusText = true) {
+    void refreshStatusAndLog(bool updateStatusText = true, bool forceLogUpdate = false) {
         bool running = false;
         uint32_t pid = 0;
         bool takeover = false;
@@ -1090,9 +1106,13 @@ struct LocalSdEnginePanel {
         }
 
         std::string tail = pk::readFileTailLossyUtf8(plugin->logFilePath(), 64 * 1024);
-        pk::setWindowTextUtf8(logBox, tail.empty() ? "（暂无 sd-server 运行日志）" : tail);
-        SendMessageW(logBox, EM_SETSEL, 0xFFFF, 0xFFFF);
-        SendMessageW(logBox, EM_SCROLLCARET, 0, 0);
+        std::string rendered = tail.empty() ? "（暂无 sd-server 运行日志）" : tail;
+        if (forceLogUpdate || rendered != lastRenderedLogText) {
+            lastRenderedLogText = rendered;
+            pk::setWindowTextUtf8(logBox, rendered);
+            SendMessageW(logBox, EM_SETSEL, 0xFFFF, 0xFFFF);
+            SendMessageW(logBox, EM_SCROLLCARET, 0, 0);
+        }
     }
 
     void autoCheckTurboIfModelNameMatches(std::string_view diffPathUtf8) {
@@ -1158,6 +1178,7 @@ struct LocalSdEnginePanel {
             st->takeoverCheck = ui.checkbox(L"接管当前会话连接", IdTakeoverCheck, 524, 246, 200, 24, cur.sessionTakeover);
 
             ui.label(L"sd-server 运行日志：", 16, 280, 200, 20);
+            st->autoRefreshCheck = ui.checkbox(L"自动刷新日志", IdAutoRefreshChk, 558, 276, 120, 24, cur.autoRefreshLog);
             ui.button(L"刷新日志", IdRefreshLogBtn, 686, 276, 78, 24);
             st->logBox = ui.multilineEdit(IdLogViewer, 16, 304, 748, 176, "", true);
 
@@ -1169,15 +1190,26 @@ struct LocalSdEnginePanel {
 
             ui.applyFont(st->font);
             st->autoCheckTurboIfModelNameMatches(pk::wideToUtf8(cur.diffusionModel.wstring()));
-            st->refreshStatusAndLog();
+            st->refreshStatusAndLog(true, true);
+            st->syncLogTimer();
             return 0;
         }
         if (msg == WM_TIMER && wp == kLogRefreshTimerId) {
-            st->refreshStatusAndLog(false);
+            st->refreshStatusAndLog(!st->busy.load(std::memory_order_acquire), false);
             return 0;
         }
         if (msg == WM_COMMAND) {
             int id = LOWORD(wp);
+            if (id == IdAutoRefreshChk) {
+                bool enabled = pk::isButtonChecked(st->autoRefreshCheck);
+                {
+                    std::lock_guard lk(st->plugin->mutex);
+                    st->plugin->config.autoRefreshLog = enabled;
+                }
+                st->syncLogTimer();
+                if (enabled) st->refreshStatusAndLog(!st->busy.load(std::memory_order_acquire), false);
+                return 0;
+            }
             if (id == IdStopSrvBtn) {
                 st->cancelRequested.store(true, std::memory_order_release);
                 st->plugin->stopLocalServer();
@@ -1225,7 +1257,7 @@ struct LocalSdEnginePanel {
                 return 0;
             }
 
-            if (id == IdRefreshLogBtn) { st->refreshStatusAndLog(); return 0; }
+            if (id == IdRefreshLogBtn) { st->refreshStatusAndLog(true, true); return 0; }
 
             if (id == IdStartSrvBtn) {
                 try {

@@ -90,7 +90,7 @@ int wmain(int argc, wchar_t** argv) {
         helper.consumeBytesToString(outErr);
 
         // 3. Verify native stable-diffusion.cpp `/sdcpp/v1/img_gen` + `/sdcpp/v1/jobs/<id>` job API with Turbo custom_sigmas & preview!
-        Json turboCfg{{"turbo", true}, {"session_takeover", true}};
+        Json turboCfg{{"turbo", true}, {"auto_refresh_log", false}, {"session_takeover", true}};
         plugin.desc->invoke_command(plugin.instance, "configure", turboCfg.dump().c_str(), nullptr, nullptr, &outRes, &outErr);
         helper.consumeBytesToString(outRes);
 
@@ -137,12 +137,12 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
 
-        // Verify cold-restart safety: reloading plugin from disk NEVER leaves zombie session_takeover=true when daemon isn't running!
+        // Verify cold-restart safety: reloading plugin from disk NEVER leaves zombie session_takeover=true, while preserving auto_refresh_log!
         meme::test_harness::LoadedPluginUnderTest restarted(argv[1], env);
         restarted.desc->invoke_command(restarted.instance, "status", "{}", nullptr, nullptr, &outRes, &outErr);
         Json restartSt = Json::parse(helper.consumeBytesToString(outRes));
-        if (restartSt.at("session_takeover") != false) {
-            std::cerr << "Expected cold-restart session_takeover to reset to false!\n";
+        if (restartSt.at("session_takeover") != false || restartSt.at("auto_refresh_log") != false) {
+            std::cerr << "Expected cold-restart session_takeover=false and persisted auto_refresh_log=false!\n";
             return 1;
         }
 
