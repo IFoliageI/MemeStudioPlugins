@@ -1,19 +1,49 @@
 {
   "api_version": 2,
-  "id": "memestudio.example",
-  "name": "示例一致性增强插件",
+  "id": "memestudio.moss-image-sft",
+  "name": "MOSS-Image-SFT 本地绘图",
   "version": "2.0.0",
-  "description": "MemeStudioPlugins 标准 C ABI v2 开发模板插件，演示实例隔离状态、提示词增强与配置命令。",
-  "library": "example.dll",
+  "description": "托管本地 stable-diffusion.cpp (sd-server) 运行 MOSS-Image-SFT（搭配 Qwen3.5-9B 编码器、外部 tokenizer.json 与 FLUX.2 VAE）执行离线中英文文生图与图生图精修，临时接管当前会话而不改动已保存的云端密钥。",
+  "library": "moss-image-sft.dll",
   "commands": [
     {
+      "id": "open-panel",
+      "title": "MOSS-Image…",
+      "toolbar": true
+    },
+    {
+      "id": "get-ui-schema",
+      "title": "获取声明式面板定义",
+      "toolbar": false
+    },
+    {
       "id": "configure",
-      "title": "示例插件配置…",
+      "title": "保存本地推理配置",
+      "toolbar": false
+    },
+    {
+      "id": "inspect-models",
+      "title": "检测本地模型目录",
+      "toolbar": false
+    },
+    {
+      "id": "start",
+      "title": "启动本地推理引擎",
+      "toolbar": false
+    },
+    {
+      "id": "stop",
+      "title": "停止本地推理引擎并释放显存",
+      "toolbar": false
+    },
+    {
+      "id": "read-log",
+      "title": "读取推理日志尾部",
       "toolbar": false
     },
     {
       "id": "status",
-      "title": "查看示例状态",
+      "title": "查询本地推理状态",
       "toolbar": false
     }
   ]
