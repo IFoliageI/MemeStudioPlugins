@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
@@ -20,6 +21,157 @@ namespace pk = meme::plugin_kit;
 
 constexpr const char* kPluginId = "memestudio.minimax-h3-image";
 
+
+struct LoraEntry {
+    std::string path;
+    double multiplier = 1.0;
+    bool enabled = true;
+};
+
+struct ResolvedLoraRuntime {
+    pk::fs::path loraModelDir;
+    Json requestLoraArray = Json::array();
+};
+
+std::vector<LoraEntry> parseLoraSpecText(std::string_view text) {
+    std::vector<LoraEntry> out;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t sep = text.find_first_of(";\r\n", start);
+        std::string_view token = (sep == std::string_view::npos) ? text.substr(start) : text.substr(start, sep - start);
+        std::string trimmed = pk::trimAscii(token);
+        if (!trimmed.empty()) {
+            double mult = 1.0;
+            size_t lastSlash = trimmed.find_last_of("\\/");
+            size_t lastColon = trimmed.rfind(':');
+            if (lastColon != std::string::npos && (lastSlash == std::string::npos || lastColon > lastSlash) &&
+                lastColon + 1 < trimmed.size()) {
+                std::string numPart = pk::trimAscii(std::string_view(trimmed).substr(lastColon + 1));
+                try {
+                    size_t parsedLen = 0;
+                    double v = std::stod(numPart, &parsedLen);
+                    if (parsedLen == numPart.size() && std::isfinite(v)) {
+                        mult = std::clamp(v, -5.0, 5.0);
+                        trimmed = pk::trimAscii(std::string_view(trimmed).substr(0, lastColon));
+                    }
+                } catch (...) {}
+            }
+            if (!trimmed.empty()) {
+                out.push_back(LoraEntry{std::move(trimmed), mult, true});
+            }
+        }
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return out;
+}
+
+std::string formatLoraSpecText(const std::vector<LoraEntry>& loras) {
+    std::string out;
+    for (const auto& item : loras) {
+        if (!item.enabled || item.path.empty()) continue;
+        if (!out.empty()) out += "; ";
+        out += item.path;
+        if (std::abs(item.multiplier - 1.0) > 1e-4) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), ":%.2g", item.multiplier);
+            out += buf;
+        }
+    }
+    return out;
+}
+
+bool looksLikeLoraFilename(std::string_view lowerName) {
+    return lowerName.find("lora") != std::string_view::npos ||
+           lowerName.find("adapter") != std::string_view::npos;
+}
+
+pk::fs::path commonParentDirectory(const std::vector<pk::fs::path>& dirs) {
+    if (dirs.empty()) return {};
+    std::vector<pk::fs::path> parts;
+    for (const auto& p : dirs[0].lexically_normal()) parts.push_back(p);
+    for (size_t i = 1; i < dirs.size(); ++i) {
+        std::vector<pk::fs::path> cur;
+        for (const auto& p : dirs[i].lexically_normal()) cur.push_back(p);
+        size_t keep = 0;
+        while (keep < parts.size() && keep < cur.size()) {
+            std::wstring a = parts[keep].wstring();
+            std::wstring b = cur[keep].wstring();
+            for (auto& ch : a) ch = static_cast<wchar_t>(std::towlower(ch));
+            for (auto& ch : b) ch = static_cast<wchar_t>(std::towlower(ch));
+            if (a != b) break;
+            ++keep;
+        }
+        parts.resize(keep);
+        if (parts.empty()) return {};
+    }
+    pk::fs::path result;
+    for (const auto& p : parts) result /= p;
+    return result;
+}
+
+ResolvedLoraRuntime resolveLoraRuntime(
+    const pk::fs::path& explicitLoraDir,
+    const std::vector<LoraEntry>& loras,
+    bool requireFilesExist) {
+    ResolvedLoraRuntime rt;
+    std::vector<std::pair<pk::fs::path, double>> active;
+    for (const auto& entry : loras) {
+        if (!entry.enabled) continue;
+        std::string cleaned = pk::trimAscii(entry.path);
+        if (cleaned.empty()) continue;
+        pk::fs::path p = pk::utf8ToWideStrict(cleaned);
+        if (p.is_relative() && !explicitLoraDir.empty()) {
+            p = explicitLoraDir / p;
+        }
+        if (requireFilesExist && !pk::fs::is_regular_file(p)) {
+            throw pk::PluginError("指定的 LoRA 权重文件不存在：" + pk::wideToUtf8(p.wstring()));
+        }
+        active.emplace_back(p.lexically_normal(), std::clamp(entry.multiplier, -5.0, 5.0));
+    }
+    if (active.empty()) {
+        if (!explicitLoraDir.empty()) rt.loraModelDir = explicitLoraDir;
+        return rt;
+    }
+
+    if (!explicitLoraDir.empty()) {
+        rt.loraModelDir = explicitLoraDir.lexically_normal();
+    } else {
+        std::vector<pk::fs::path> parents;
+        parents.reserve(active.size());
+        for (const auto& [fp, _] : active) {
+            if (fp.is_absolute() && !fp.parent_path().empty()) {
+                parents.push_back(fp.parent_path());
+            }
+        }
+        if (!parents.empty()) {
+            rt.loraModelDir = commonParentDirectory(parents);
+        }
+    }
+
+    for (const auto& [fp, mult] : active) {
+        std::string relUtf8;
+        if (!rt.loraModelDir.empty() && fp.is_absolute()) {
+            std::error_code ec;
+            pk::fs::path rel = pk::fs::relative(fp, rt.loraModelDir, ec);
+            if (ec || rel.empty()) rel = fp.lexically_relative(rt.loraModelDir);
+            std::wstring relW = rel.generic_wstring();
+            if (relW.empty() || relW == L"." || relW.starts_with(L"..")) {
+                if (requireFilesExist) {
+                    throw pk::PluginError("所有启用的 LoRA 必须位于同一公共目录（或所选 LoRA 目录）下，才能由 sd-server --lora-model-dir 挂载：" + pk::wideToUtf8(fp.wstring()));
+                }
+                relUtf8 = pk::wideToUtf8(fp.filename().wstring());
+            } else {
+                relUtf8 = pk::wideToUtf8(relW);
+            }
+        } else {
+            relUtf8 = pk::wideToUtf8(fp.generic_wstring());
+        }
+        rt.requestLoraArray.push_back(Json{{"path", relUtf8}, {"multiplier", mult}});
+    }
+    return rt;
+}
+
 struct MiniMaxH3LocalConfig {
     pk::fs::path sdServerExe;
     pk::fs::path modelDirectory;
@@ -28,6 +180,8 @@ struct MiniMaxH3LocalConfig {
     pk::fs::path llmPath;
     pk::fs::path connectorPath; // Optional --embeddings-connectors (P-H3 text connector or ClipProj)
     pk::fs::path mmprojPath;    // Optional --llm_vision for separate vision tower
+    pk::fs::path loraDir;
+    std::vector<LoraEntry> loras;
     std::string modelAlias = "minimax-h3-image-local";
     uint16_t port = 18192;
     std::string bearerKey;
@@ -228,6 +382,7 @@ std::vector<wchar_t> buildGpuAugmentedEnvironment(const pk::fs::path& exeDir) {
 struct SdServerCapabilities {
     std::wstring visionFlag = L"--llm_vision";
     bool supportsDiffusionFa = false;
+    bool supportsLoraModelDir = false;
     bool supportsMaxVram = false;
     bool supportsVaeTiling = false;
     bool supportsEmbeddingsConnectors = false;
@@ -312,6 +467,7 @@ SdServerCapabilities probeSdServerBinary(const pk::fs::path& exePath, const pk::
         caps.visionFlag = L"--llm-vision";
     }
     caps.supportsDiffusionFa = (helpText.find("--diffusion-fa") != std::string::npos);
+    caps.supportsLoraModelDir = (helpText.find("--lora-model-dir") != std::string::npos);
     caps.supportsMaxVram = (helpText.find("--max-vram") != std::string::npos);
     caps.supportsVaeTiling = (helpText.find("--vae-tiling") != std::string::npos);
     caps.supportsEmbeddingsConnectors = (helpText.find("--embeddings-connectors") != std::string::npos);
@@ -486,6 +642,8 @@ struct MiniMaxH3Plugin {
                 {{"id", "llm"}, {"type", "file_picker"}, {"label", "文本编码器 (Qwen3-VL-32B / P-H3-4B / Qwen3-VL-4B)"}, {"required", true}},
                 {{"id", "embeddings_connectors"}, {"type", "file_picker"}, {"label", "文本连接器 / ClipProj (可选，配独立 4B/8B)"}},
                 {{"id", "mmproj"}, {"type", "file_picker"}, {"label", "视觉投影 mmproj (可选，独立视觉塔)"}},
+                {{"id", "lora_dir"}, {"type", "folder_picker"}, {"label", "LoRA 目录 (可选，不填则自动推断)"}},
+                {{"id", "lora_spec"}, {"type", "string"}, {"label", "挂载 LoRA 列表 (路径:权重，分号分隔多个)"}},
                 {{"id", "port"}, {"type", "int"}, {"label", "本地监听端口"}, {"min", 1024}, {"max", 65535}, {"default", 18192}},
                 {{"id", "model_alias"}, {"type", "string"}, {"label", "模型别名"}, {"default", "minimax-h3-image-local"}},
                 {{"id", "pdd_6step"}, {"type", "bool"}, {"label", "6步 PDD 官方采样调度 (CFG=1.0)"}, {"default", true}},
@@ -559,6 +717,7 @@ struct MiniMaxH3Plugin {
             {"llm_candidates", Json::array()},
             {"connector_candidates", Json::array()},
             {"mmproj_candidates", Json::array()},
+            {"lora_candidates", Json::array()},
             {"skipped_corrupt_files", Json::array()}
         };
 
@@ -618,7 +777,9 @@ struct MiniMaxH3Plugin {
                 }
             } else if (ext == L".safetensors" || ext == L".sft") {
                 std::string fullUtf8 = pk::wideToUtf8(entry.path().wstring());
-                if (looksLikeMmprojFilename(filenameLower)) {
+                if (looksLikeLoraFilename(filenameLower)) {
+                    report["lora_candidates"].push_back(fullUtf8);
+                } else if (looksLikeMmprojFilename(filenameLower)) {
                     report["mmproj_candidates"].push_back(fullUtf8);
                 } else if (looksLikeConnectorFilename(filenameLower)) {
                     report["connector_candidates"].push_back(fullUtf8);
@@ -644,6 +805,15 @@ struct MiniMaxH3Plugin {
             {"llm", pk::wideToUtf8(config.llmPath.wstring())},
             {"embeddings_connectors", pk::wideToUtf8(config.connectorPath.wstring())},
             {"mmproj", pk::wideToUtf8(config.mmprojPath.wstring())},
+            {"lora_dir", pk::wideToUtf8(config.loraDir.wstring())},
+            {"loras", [&]() {
+                Json arr = Json::array();
+                for (const auto& l : config.loras) {
+                    arr.push_back(Json{{"path", l.path}, {"multiplier", l.multiplier}, {"enabled", l.enabled}});
+                }
+                return arr;
+            }()},
+            {"lora_spec", formatLoraSpecText(config.loras)},
             {"model_alias", config.modelAlias},
             {"port", config.port},
             {"pdd_6step", config.pdd6StepPreset},
@@ -677,6 +847,26 @@ struct MiniMaxH3Plugin {
         optPath("embeddings_connectors", config.connectorPath);
         optPath("mmproj", config.mmprojPath);
 
+        optPath("lora_dir", config.loraDir);
+        if (j.contains("loras") && j["loras"].is_array()) {
+            config.loras.clear();
+            for (const auto& item : j["loras"]) {
+                if (item.is_string()) {
+                    auto parsed = parseLoraSpecText(item.get<std::string>());
+                    config.loras.insert(config.loras.end(), parsed.begin(), parsed.end());
+                } else if (item.is_object() && item.contains("path") && item["path"].is_string()) {
+                    std::string lp = pk::trimAscii(item["path"].get<std::string>());
+                    if (!lp.empty()) {
+                        double m = item.contains("multiplier") && item["multiplier"].is_number()
+                            ? std::clamp(item["multiplier"].get<double>(), -5.0, 5.0) : 1.0;
+                        bool en = item.value("enabled", true);
+                        config.loras.push_back(LoraEntry{std::move(lp), m, en});
+                    }
+                }
+            }
+        } else if (j.contains("lora_spec") && j["lora_spec"].is_string()) {
+            config.loras = parseLoraSpecText(j["lora_spec"].get<std::string>());
+        }
         if (j.contains("model_alias") && j["model_alias"].is_string()) {
             std::string alias = pk::trimAscii(j["model_alias"].get<std::string>());
             if (alias.empty()) throw pk::PluginError("模型别名不能为空");
@@ -777,6 +967,14 @@ struct MiniMaxH3Plugin {
             }
             args.push_back(caps.visionFlag);
             args.push_back(snap.mmprojPath.wstring());
+        }
+        ResolvedLoraRuntime loraRt = resolveLoraRuntime(snap.loraDir, snap.loras, true);
+        if (!loraRt.loraModelDir.empty()) {
+            if (!caps.supportsLoraModelDir) {
+                throw pk::PluginError("当前版本的 sd-server.exe 不支持 --lora-model-dir 参数，无法挂载 LoRA");
+            }
+            args.push_back(L"--lora-model-dir");
+            args.push_back(loraRt.loraModelDir.wstring());
         }
         if (snap.offloadToCpu) {
             args.push_back(L"--offload-to-cpu");
@@ -955,6 +1153,10 @@ struct MiniMaxH3Plugin {
             jobReq["ref_images"] = refImages;
         }
 
+        ResolvedLoraRuntime loraRt = resolveLoraRuntime(snap.loraDir, snap.loras, false);
+        if (!loraRt.requestLoraArray.empty()) {
+            jobReq["lora"] = loraRt.requestLoraArray;
+        }
         std::string jobReqStr = jobReq.dump();
         std::string imgGenUrl = "http://127.0.0.1:" + std::to_string(snap.port) + "/sdcpp/v1/img_gen";
         Json submitSpec{
@@ -1050,6 +1252,11 @@ struct MiniMaxH3Plugin {
                 {"cfg_scale", cfg}
             };
             if (!refImages.empty()) oaiBody["reference_images"] = refImages;
+            if (!loraRt.requestLoraArray.empty()) {
+                std::string pStr = oaiBody.value("prompt", std::string());
+                pStr += " <sd_cpp_extra_args>" + Json{{"lora", loraRt.requestLoraArray}}.dump() + "</sd_cpp_extra_args>";
+                oaiBody["prompt"] = std::move(pStr);
+            }
             std::string oaiBodyStr = oaiBody.dump();
             std::string oaiUrl = "http://127.0.0.1:" + std::to_string(snap.port) +
                                  (refImages.empty() ? "/v1/images/generations" : "/v1/images/edits");
@@ -1102,6 +1309,7 @@ struct LocalMiniMaxH3Panel {
     HWND sdExe = nullptr;
     HWND modelDir = nullptr, diffEdit = nullptr, vaeEdit = nullptr, llmEdit = nullptr;
     HWND connEdit = nullptr, mmprojEdit = nullptr;
+    HWND loraEdit = nullptr;
     HWND portEdit = nullptr, aliasEdit = nullptr, stepsEdit = nullptr, cfgEdit = nullptr;
     HWND pddCheck = nullptr, offloadCheck = nullptr, faCheck = nullptr, vaeTileCheck = nullptr, takeoverCheck = nullptr;
     HWND autoRefreshCheck = nullptr;
@@ -1151,6 +1359,9 @@ struct LocalMiniMaxH3Panel {
         IdStartSrvBtn    = 4029,
         IdStopSrvBtn     = 4030,
         IdSaveCfgBtn     = 4031,
+        IdLoraEdit       = 4901,
+        IdPickLoraBtn    = 4902,
+        IdClearLoraBtn   = 4903,
         IdClosePanelBtn  = 4032
     };
 
@@ -1169,6 +1380,7 @@ struct LocalMiniMaxH3Panel {
             {"llm", pk::trimAscii(pk::getWindowTextUtf8(llmEdit))},
             {"embeddings_connectors", pk::trimAscii(pk::getWindowTextUtf8(connEdit))},
             {"mmproj", pk::trimAscii(pk::getWindowTextUtf8(mmprojEdit))},
+            {"lora_spec", pk::trimAscii(pk::getWindowTextUtf8(loraEdit))},
             {"port", port},
             {"model_alias", alias},
             {"steps", steps},
@@ -1275,33 +1487,38 @@ struct LocalMiniMaxH3Panel {
             st->mmprojEdit = ui.edit(IdMmprojEdit, 162, 204, 518, 26, pk::wideToUtf8(cur.mmprojPath.wstring()));
             ui.button(L"选择…", IdPickMmprojBtn, 686, 204, 78, 26);
 
-            ui.label(L"端口：", 16, 246, 46, 20);
-            st->portEdit = ui.edit(IdPortEdit, 64, 242, 72, 26, std::to_string(cur.port), ES_NUMBER);
-            ui.label(L"别名：", 148, 246, 46, 20);
-            st->aliasEdit = ui.edit(IdAliasEdit, 196, 242, 196, 26, cur.modelAlias);
-            ui.label(L"步数：", 406, 246, 46, 20);
-            st->stepsEdit = ui.edit(IdStepsEdit, 454, 242, 58, 26, std::to_string(cur.steps), ES_NUMBER);
-            ui.label(L"CFG：", 526, 246, 42, 20);
+            ui.label(L"LoRA 挂载 (可选)：", 16, 240, 145, 20);
+            st->loraEdit = ui.edit(IdLoraEdit, 162, 236, 434, 26, formatLoraSpecText(cur.loras));
+            ui.button(L"添加…", IdPickLoraBtn, 602, 236, 78, 26);
+            ui.button(L"清空", IdClearLoraBtn, 686, 236, 78, 26);
+
+            ui.label(L"端口：", 16, 278, 46, 20);
+            st->portEdit = ui.edit(IdPortEdit, 64, 274, 72, 26, std::to_string(cur.port), ES_NUMBER);
+            ui.label(L"别名：", 148, 278, 46, 20);
+            st->aliasEdit = ui.edit(IdAliasEdit, 196, 274, 196, 26, cur.modelAlias);
+            ui.label(L"步数：", 406, 278, 46, 20);
+            st->stepsEdit = ui.edit(IdStepsEdit, 454, 274, 58, 26, std::to_string(cur.steps), ES_NUMBER);
+            ui.label(L"CFG：", 526, 278, 42, 20);
             char cfgBuf[32]{};
             std::snprintf(cfgBuf, sizeof(cfgBuf), "%.2g", cur.cfgScale);
-            st->cfgEdit = ui.edit(IdCfgEdit, 570, 242, 62, 26, cfgBuf);
+            st->cfgEdit = ui.edit(IdCfgEdit, 570, 274, 62, 26, cfgBuf);
 
-            st->pddCheck      = ui.checkbox(L"6步 PDD 调度", IdPddCheck, 16, 278, 128, 24, cur.pdd6StepPreset);
-            st->offloadCheck  = ui.checkbox(L"CPU 卸载", IdOffloadCheck, 152, 278, 106, 24, cur.offloadToCpu);
-            st->faCheck       = ui.checkbox(L"Flash Attention", IdFaCheck, 266, 278, 134, 24, cur.diffusionFa);
-            st->vaeTileCheck  = ui.checkbox(L"VAE 分块", IdVaeTileCheck, 408, 278, 108, 24, cur.vaeTiling);
-            st->takeoverCheck = ui.checkbox(L"接管当前会话连接", IdTakeoverCheck, 524, 278, 180, 24, cur.sessionTakeover);
+            st->pddCheck      = ui.checkbox(L"6步 PDD 调度", IdPddCheck, 16, 310, 128, 24, cur.pdd6StepPreset);
+            st->offloadCheck  = ui.checkbox(L"CPU 卸载", IdOffloadCheck, 152, 310, 106, 24, cur.offloadToCpu);
+            st->faCheck       = ui.checkbox(L"Flash Attention", IdFaCheck, 266, 310, 134, 24, cur.diffusionFa);
+            st->vaeTileCheck  = ui.checkbox(L"VAE 分块", IdVaeTileCheck, 408, 310, 108, 24, cur.vaeTiling);
+            st->takeoverCheck = ui.checkbox(L"接管当前会话连接", IdTakeoverCheck, 524, 310, 180, 24, cur.sessionTakeover);
 
-            ui.label(L"sd-server 运行日志：", 16, 312, 200, 20);
-            st->autoRefreshCheck = ui.checkbox(L"自动刷新日志", IdAutoRefreshChk, 558, 308, 120, 24, cur.autoRefreshLog);
-            ui.button(L"刷新日志", IdRefreshLogBtn, 686, 308, 78, 24);
-            st->logBox = ui.multilineEdit(IdLogViewer, 16, 336, 748, 194, "", true);
+            ui.label(L"sd-server 运行日志：", 16, 344, 200, 20);
+            st->autoRefreshCheck = ui.checkbox(L"自动刷新日志", IdAutoRefreshChk, 558, 340, 120, 24, cur.autoRefreshLog);
+            ui.button(L"刷新日志", IdRefreshLogBtn, 686, 340, 78, 24);
+            st->logBox = ui.multilineEdit(IdLogViewer, 16, 368, 748, 194, "", true);
 
-            st->statusLabel = ui.label(L"", 16, 540, 748, 22);
-            st->startBtn = ui.button(L"启动引擎并接管", IdStartSrvBtn, 290, 570, 136, 34, true);
-            st->stopBtn  = ui.button(L"停止并释放显存", IdStopSrvBtn, 434, 570, 132, 34);
-            st->saveBtn  = ui.button(L"仅保存设置", IdSaveCfgBtn, 574, 570, 102, 34);
-            ui.button(L"关闭", IdClosePanelBtn, 684, 570, 80, 34);
+            st->statusLabel = ui.label(L"", 16, 572, 748, 22);
+            st->startBtn = ui.button(L"启动引擎并接管", IdStartSrvBtn, 290, 602, 136, 34, true);
+            st->stopBtn  = ui.button(L"停止并释放显存", IdStopSrvBtn, 434, 602, 132, 34);
+            st->saveBtn  = ui.button(L"仅保存设置", IdSaveCfgBtn, 574, 602, 102, 34);
+            ui.button(L"关闭", IdClosePanelBtn, 684, 602, 80, 34);
 
             ui.applyFont(st->font);
             st->refreshStatusAndLog(true, true);
@@ -1348,6 +1565,19 @@ struct LocalMiniMaxH3Panel {
             if (id == IdPickLlmBtn)    { pickToEdit(st->llmEdit, false, L"选择文本编码器 (Qwen3-VL-32B / P-H3-4B / Qwen3-VL-4B)"); return 0; }
             if (id == IdPickConnBtn)   { pickToEdit(st->connEdit, false, L"选择文本连接器 / ClipProj 权重 (可选)"); return 0; }
             if (id == IdPickMmprojBtn) { pickToEdit(st->mmprojEdit, false, L"选择视觉投影 mmproj (可选)"); return 0; }
+
+            if (id == IdPickLoraBtn) {
+                if (auto p = pk::pickSinglePath(w, false, false, L"选择 LoRA 权重文件 (.safetensors)")) {
+                    std::string curTxt = pk::trimAscii(pk::getWindowTextUtf8(st->loraEdit));
+                    std::string added = pk::wideToUtf8(p->wstring()) + ":1.0";
+                    pk::setWindowTextUtf8(st->loraEdit, curTxt.empty() ? added : (curTxt + "; " + added));
+                }
+                return 0;
+            }
+            if (id == IdClearLoraBtn) {
+                pk::setWindowTextUtf8(st->loraEdit, "");
+                return 0;
+            }
 
             if (id == IdScanDirBtn) {
                 try {
@@ -1467,7 +1697,7 @@ int32_t MEMESTUDIO_CALL abiInvokeCommand(
             auto* pctx = new PanelT{self};
             if (self->host.raw()->open_panel(
                     self->host.raw()->host_ctx, "minimax-h3-image", ownerHwnd,
-                    780, 620, "MiniMax-H3-Image 本地绘图配置",
+                    780, 652, "MiniMax-H3-Image 本地绘图配置",
                     PanelT::wndProc, pctx, PanelT::onDestroy) != 0) {
                 delete pctx;
                 throw pk::PluginError("无法打开 MiniMax-H3-Image 本地绘图面板");
