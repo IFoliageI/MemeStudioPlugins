@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
@@ -20,12 +21,165 @@ namespace pk = meme::plugin_kit;
 
 constexpr const char* kPluginId = "memestudio.flux3-klein";
 
+
+struct LoraEntry {
+    std::string path;
+    double multiplier = 1.0;
+    bool enabled = true;
+};
+
+struct ResolvedLoraRuntime {
+    pk::fs::path loraModelDir;
+    Json requestLoraArray = Json::array();
+};
+
+std::vector<LoraEntry> parseLoraSpecText(std::string_view text) {
+    std::vector<LoraEntry> out;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t sep = text.find_first_of(";\r\n", start);
+        std::string_view token = (sep == std::string_view::npos) ? text.substr(start) : text.substr(start, sep - start);
+        std::string trimmed = pk::trimAscii(token);
+        if (!trimmed.empty()) {
+            double mult = 1.0;
+            size_t lastSlash = trimmed.find_last_of("\\/");
+            size_t lastColon = trimmed.rfind(':');
+            if (lastColon != std::string::npos && (lastSlash == std::string::npos || lastColon > lastSlash) &&
+                lastColon + 1 < trimmed.size()) {
+                std::string numPart = pk::trimAscii(std::string_view(trimmed).substr(lastColon + 1));
+                try {
+                    size_t parsedLen = 0;
+                    double v = std::stod(numPart, &parsedLen);
+                    if (parsedLen == numPart.size() && std::isfinite(v)) {
+                        mult = std::clamp(v, -5.0, 5.0);
+                        trimmed = pk::trimAscii(std::string_view(trimmed).substr(0, lastColon));
+                    }
+                } catch (...) {}
+            }
+            if (!trimmed.empty()) {
+                out.push_back(LoraEntry{std::move(trimmed), mult, true});
+            }
+        }
+        if (sep == std::string_view::npos) break;
+        start = sep + 1;
+    }
+    return out;
+}
+
+std::string formatLoraSpecText(const std::vector<LoraEntry>& loras) {
+    std::string out;
+    for (const auto& item : loras) {
+        if (!item.enabled || item.path.empty()) continue;
+        if (!out.empty()) out += "; ";
+        out += item.path;
+        if (std::abs(item.multiplier - 1.0) > 1e-4) {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), ":%.2g", item.multiplier);
+            out += buf;
+        }
+    }
+    return out;
+}
+
+bool looksLikeLoraFilename(std::string_view lowerName) {
+    return lowerName.find("lora") != std::string_view::npos ||
+           lowerName.find("adapter") != std::string_view::npos;
+}
+
+pk::fs::path commonParentDirectory(const std::vector<pk::fs::path>& dirs) {
+    if (dirs.empty()) return {};
+    std::vector<pk::fs::path> parts;
+    for (const auto& p : dirs[0].lexically_normal()) parts.push_back(p);
+    for (size_t i = 1; i < dirs.size(); ++i) {
+        std::vector<pk::fs::path> cur;
+        for (const auto& p : dirs[i].lexically_normal()) cur.push_back(p);
+        size_t keep = 0;
+        while (keep < parts.size() && keep < cur.size()) {
+            std::wstring a = parts[keep].wstring();
+            std::wstring b = cur[keep].wstring();
+            for (auto& ch : a) ch = static_cast<wchar_t>(std::towlower(ch));
+            for (auto& ch : b) ch = static_cast<wchar_t>(std::towlower(ch));
+            if (a != b) break;
+            ++keep;
+        }
+        parts.resize(keep);
+        if (parts.empty()) return {};
+    }
+    pk::fs::path result;
+    for (const auto& p : parts) result /= p;
+    return result;
+}
+
+ResolvedLoraRuntime resolveLoraRuntime(
+    const pk::fs::path& explicitLoraDir,
+    const std::vector<LoraEntry>& loras,
+    bool requireFilesExist) {
+    ResolvedLoraRuntime rt;
+    std::vector<std::pair<pk::fs::path, double>> active;
+    for (const auto& entry : loras) {
+        if (!entry.enabled) continue;
+        std::string cleaned = pk::trimAscii(entry.path);
+        if (cleaned.empty()) continue;
+        pk::fs::path p = pk::utf8ToWideStrict(cleaned);
+        if (p.is_relative() && !explicitLoraDir.empty()) {
+            p = explicitLoraDir / p;
+        }
+        if (requireFilesExist && !pk::fs::is_regular_file(p)) {
+            throw pk::PluginError("指定的 LoRA 权重文件不存在：" + pk::wideToUtf8(p.wstring()));
+        }
+        active.emplace_back(p.lexically_normal(), std::clamp(entry.multiplier, -5.0, 5.0));
+    }
+    if (active.empty()) {
+        if (!explicitLoraDir.empty()) rt.loraModelDir = explicitLoraDir;
+        return rt;
+    }
+
+    if (!explicitLoraDir.empty()) {
+        rt.loraModelDir = explicitLoraDir.lexically_normal();
+    } else {
+        std::vector<pk::fs::path> parents;
+        parents.reserve(active.size());
+        for (const auto& [fp, _] : active) {
+            if (fp.is_absolute() && !fp.parent_path().empty()) {
+                parents.push_back(fp.parent_path());
+            }
+        }
+        if (!parents.empty()) {
+            rt.loraModelDir = commonParentDirectory(parents);
+        }
+    }
+
+    for (const auto& [fp, mult] : active) {
+        std::string relUtf8;
+        if (!rt.loraModelDir.empty() && fp.is_absolute()) {
+            std::error_code ec;
+            pk::fs::path rel = pk::fs::relative(fp, rt.loraModelDir, ec);
+            if (ec || rel.empty()) rel = fp.lexically_relative(rt.loraModelDir);
+            std::wstring relW = rel.generic_wstring();
+            if (relW.empty() || relW == L"." || relW.starts_with(L"..")) {
+                if (requireFilesExist) {
+                    throw pk::PluginError("所有启用的 LoRA 必须位于同一公共目录（或所选 LoRA 目录）下，才能由 sd-server --lora-model-dir 挂载：" + pk::wideToUtf8(fp.wstring()));
+                }
+                relUtf8 = pk::wideToUtf8(fp.filename().wstring());
+            } else {
+                relUtf8 = pk::wideToUtf8(relW);
+            }
+        } else {
+            relUtf8 = pk::wideToUtf8(fp.generic_wstring());
+        }
+        rt.requestLoraArray.push_back(Json{{"path", relUtf8}, {"multiplier", mult}});
+    }
+    return rt;
+}
+
 struct Flux3KleinLocalConfig {
     pk::fs::path sdServerExe;
     pk::fs::path modelDirectory;
     pk::fs::path diffusionModel;
     pk::fs::path vaePath;
     pk::fs::path llmPath;
+    pk::fs::path loraDir;
+    std::vector<LoraEntry> loras;
     std::string modelAlias = "flux3-klein-local";
     uint16_t port = 18194;
     std::string bearerKey;
@@ -224,6 +378,7 @@ std::vector<wchar_t> buildGpuAugmentedEnvironment(const pk::fs::path& exeDir) {
 
 struct SdServerCapabilities {
     bool supportsDiffusionFa = false;
+    bool supportsLoraModelDir = false;
     bool supportsMaxVram = false;
 };
 
@@ -301,6 +456,7 @@ SdServerCapabilities probeSdServerBinary(const pk::fs::path& exePath, const pk::
 
     SdServerCapabilities caps;
     caps.supportsDiffusionFa = (helpText.find("--diffusion-fa") != std::string::npos);
+    caps.supportsLoraModelDir = (helpText.find("--lora-model-dir") != std::string::npos);
     caps.supportsMaxVram = (helpText.find("--max-vram") != std::string::npos);
     return caps;
 }
@@ -471,6 +627,8 @@ struct Flux3KleinPlugin {
                 {{"id", "diffusion_model"}, {"type", "file_picker"}, {"label", "FLUX.3 Image Klein / Base 扩散模型"}, {"required", true}},
                 {{"id", "vae"}, {"type", "file_picker"}, {"label", "FLUX.2 VAE (flux2_ae.safetensors / ae.safetensors)"}, {"required", true}},
                 {{"id", "llm"}, {"type", "file_picker"}, {"label", "Qwen3-VL-4B 文本编码器"}, {"required", true}},
+                {{"id", "lora_dir"}, {"type", "folder_picker"}, {"label", "LoRA 目录 (可选，不填则自动推断)"}},
+                {{"id", "lora_spec"}, {"type", "string"}, {"label", "挂载 LoRA 列表 (路径:权重，分号分隔多个)"}},
                 {{"id", "port"}, {"type", "int"}, {"label", "本地监听端口"}, {"min", 1024}, {"max", 65535}, {"default", 18194}},
                 {{"id", "model_alias"}, {"type", "string"}, {"label", "模型别名"}, {"default", "flux3-klein-local"}},
                 {{"id", "distilled"}, {"type", "bool"}, {"label", "Klein 16步蒸馏预设 (CFG=1.0)"}, {"default", true}},
@@ -531,6 +689,7 @@ struct Flux3KleinPlugin {
             {"diffusion_candidates", Json::array()},
             {"vae_candidates", Json::array()},
             {"llm_candidates", Json::array()},
+            {"lora_candidates", Json::array()},
             {"skipped_corrupt_files", Json::array()},
             {"recommend_distilled", true}
         };
@@ -588,7 +747,9 @@ struct Flux3KleinPlugin {
                 }
             } else if (ext == L".safetensors" || ext == L".sft") {
                 std::string fullUtf8 = pk::wideToUtf8(entry.path().wstring());
-                if (looksLikeFlux2VaeFilename(filenameLower)) {
+                if (looksLikeLoraFilename(filenameLower)) {
+                    report["lora_candidates"].push_back(fullUtf8);
+                } else if (looksLikeFlux2VaeFilename(filenameLower)) {
                     report["vae_candidates"].push_back(fullUtf8);
                 } else if (looksLikeQwen3LlmFilename(filenameLower)) {
                     report["llm_candidates"].push_back(fullUtf8);
@@ -611,6 +772,15 @@ struct Flux3KleinPlugin {
             {"diffusion_model", pk::wideToUtf8(config.diffusionModel.wstring())},
             {"vae", pk::wideToUtf8(config.vaePath.wstring())},
             {"llm", pk::wideToUtf8(config.llmPath.wstring())},
+            {"lora_dir", pk::wideToUtf8(config.loraDir.wstring())},
+            {"loras", [&]() {
+                Json arr = Json::array();
+                for (const auto& l : config.loras) {
+                    arr.push_back(Json{{"path", l.path}, {"multiplier", l.multiplier}, {"enabled", l.enabled}});
+                }
+                return arr;
+            }()},
+            {"lora_spec", formatLoraSpecText(config.loras)},
             {"model_alias", config.modelAlias},
             {"port", config.port},
             {"distilled", config.distilledPreset},
@@ -641,6 +811,26 @@ struct Flux3KleinPlugin {
         optPath("vae", config.vaePath);
         optPath("llm", config.llmPath);
 
+        optPath("lora_dir", config.loraDir);
+        if (j.contains("loras") && j["loras"].is_array()) {
+            config.loras.clear();
+            for (const auto& item : j["loras"]) {
+                if (item.is_string()) {
+                    auto parsed = parseLoraSpecText(item.get<std::string>());
+                    config.loras.insert(config.loras.end(), parsed.begin(), parsed.end());
+                } else if (item.is_object() && item.contains("path") && item["path"].is_string()) {
+                    std::string lp = pk::trimAscii(item["path"].get<std::string>());
+                    if (!lp.empty()) {
+                        double m = item.contains("multiplier") && item["multiplier"].is_number()
+                            ? std::clamp(item["multiplier"].get<double>(), -5.0, 5.0) : 1.0;
+                        bool en = item.value("enabled", true);
+                        config.loras.push_back(LoraEntry{std::move(lp), m, en});
+                    }
+                }
+            }
+        } else if (j.contains("lora_spec") && j["lora_spec"].is_string()) {
+            config.loras = parseLoraSpecText(j["lora_spec"].get<std::string>());
+        }
         if (j.contains("model_alias") && j["model_alias"].is_string()) {
             std::string alias = pk::trimAscii(j["model_alias"].get<std::string>());
             if (alias.empty()) throw pk::PluginError("模型别名不能为空");
@@ -724,6 +914,14 @@ struct Flux3KleinPlugin {
             L"--vae", snap.vaePath.wstring(),
             L"--llm", snap.llmPath.wstring()
         };
+        ResolvedLoraRuntime loraRt = resolveLoraRuntime(snap.loraDir, snap.loras, true);
+        if (!loraRt.loraModelDir.empty()) {
+            if (!caps.supportsLoraModelDir) {
+                throw pk::PluginError("当前版本的 sd-server.exe 不支持 --lora-model-dir 参数，无法挂载 LoRA");
+            }
+            args.push_back(L"--lora-model-dir");
+            args.push_back(loraRt.loraModelDir.wstring());
+        }
         if (snap.offloadToCpu) {
             args.push_back(L"--offload-to-cpu");
         }
@@ -885,6 +1083,10 @@ struct Flux3KleinPlugin {
             jobReq["ref_images"] = refImages;
         }
 
+        ResolvedLoraRuntime loraRt = resolveLoraRuntime(snap.loraDir, snap.loras, false);
+        if (!loraRt.requestLoraArray.empty()) {
+            jobReq["lora"] = loraRt.requestLoraArray;
+        }
         std::string jobReqStr = jobReq.dump();
         std::string imgGenUrl = "http://127.0.0.1:" + std::to_string(snap.port) + "/sdcpp/v1/img_gen";
         Json submitSpec{
@@ -979,6 +1181,11 @@ struct Flux3KleinPlugin {
                 {"cfg_scale", cfg}
             };
             if (!refImages.empty()) oaiBody["reference_images"] = refImages;
+            if (!loraRt.requestLoraArray.empty()) {
+                std::string pStr = oaiBody.value("prompt", std::string());
+                pStr += " <sd_cpp_extra_args>" + Json{{"lora", loraRt.requestLoraArray}}.dump() + "</sd_cpp_extra_args>";
+                oaiBody["prompt"] = std::move(pStr);
+            }
             std::string oaiBodyStr = oaiBody.dump();
             std::string oaiUrl = "http://127.0.0.1:" + std::to_string(snap.port) +
                                  (refImages.empty() ? "/v1/images/generations" : "/v1/images/edits");
@@ -1030,6 +1237,7 @@ struct LocalFlux3KleinPanel {
 
     HWND sdExe = nullptr;
     HWND modelDir = nullptr, diffEdit = nullptr, vaeEdit = nullptr, llmEdit = nullptr;
+    HWND loraEdit = nullptr;
     HWND portEdit = nullptr, aliasEdit = nullptr, stepsEdit = nullptr, cfgEdit = nullptr;
     HWND distilledCheck = nullptr, offloadCheck = nullptr, faCheck = nullptr, takeoverCheck = nullptr;
     HWND autoRefreshCheck = nullptr;
@@ -1074,6 +1282,9 @@ struct LocalFlux3KleinPanel {
         IdStartSrvBtn    = 4227,
         IdStopSrvBtn     = 4228,
         IdSaveCfgBtn     = 4229,
+        IdLoraEdit       = 4901,
+        IdPickLoraBtn    = 4902,
+        IdClearLoraBtn   = 4903,
         IdClosePanelBtn  = 4230
     };
 
@@ -1090,6 +1301,7 @@ struct LocalFlux3KleinPanel {
             {"diffusion_model", pk::trimAscii(pk::getWindowTextUtf8(diffEdit))},
             {"vae", pk::trimAscii(pk::getWindowTextUtf8(vaeEdit))},
             {"llm", pk::trimAscii(pk::getWindowTextUtf8(llmEdit))},
+            {"lora_spec", pk::trimAscii(pk::getWindowTextUtf8(loraEdit))},
             {"port", port},
             {"model_alias", alias},
             {"steps", steps},
@@ -1198,32 +1410,37 @@ struct LocalFlux3KleinPanel {
             st->llmEdit = ui.edit(IdLlmEdit, 162, 140, 518, 26, pk::wideToUtf8(cur.llmPath.wstring()));
             ui.button(L"选择…", IdPickLlmBtn, 686, 140, 78, 26);
 
-            ui.label(L"端口：", 16, 182, 46, 20);
-            st->portEdit = ui.edit(IdPortEdit, 64, 178, 72, 26, std::to_string(cur.port), ES_NUMBER);
-            ui.label(L"别名：", 148, 182, 46, 20);
-            st->aliasEdit = ui.edit(IdAliasEdit, 196, 178, 186, 26, cur.modelAlias);
-            ui.label(L"步数：", 396, 182, 46, 20);
-            st->stepsEdit = ui.edit(IdStepsEdit, 444, 178, 58, 26, std::to_string(cur.steps), ES_NUMBER);
-            ui.label(L"CFG：", 516, 182, 42, 20);
+            ui.label(L"LoRA 挂载 (可选)：", 16, 176, 145, 20);
+            st->loraEdit = ui.edit(IdLoraEdit, 162, 172, 434, 26, formatLoraSpecText(cur.loras));
+            ui.button(L"添加…", IdPickLoraBtn, 602, 172, 78, 26);
+            ui.button(L"清空", IdClearLoraBtn, 686, 172, 78, 26);
+
+            ui.label(L"端口：", 16, 214, 46, 20);
+            st->portEdit = ui.edit(IdPortEdit, 64, 210, 72, 26, std::to_string(cur.port), ES_NUMBER);
+            ui.label(L"别名：", 148, 214, 46, 20);
+            st->aliasEdit = ui.edit(IdAliasEdit, 196, 210, 186, 26, cur.modelAlias);
+            ui.label(L"步数：", 396, 214, 46, 20);
+            st->stepsEdit = ui.edit(IdStepsEdit, 444, 210, 58, 26, std::to_string(cur.steps), ES_NUMBER);
+            ui.label(L"CFG：", 516, 214, 42, 20);
             char cfgBuf[32]{};
             std::snprintf(cfgBuf, sizeof(cfgBuf), "%.2g", cur.cfgScale);
-            st->cfgEdit = ui.edit(IdCfgEdit, 560, 178, 62, 26, cfgBuf);
+            st->cfgEdit = ui.edit(IdCfgEdit, 560, 210, 62, 26, cfgBuf);
 
-            st->distilledCheck = ui.checkbox(L"Klein 16步蒸馏 (CFG=1)", IdDistilledCheck, 16, 214, 198, 24, cur.distilledPreset);
-            st->offloadCheck   = ui.checkbox(L"低显存 CPU 卸载", IdOffloadCheck, 222, 214, 152, 24, cur.offloadToCpu);
-            st->faCheck        = ui.checkbox(L"Flash Attention", IdFaCheck, 382, 214, 146, 24, cur.diffusionFa);
-            st->takeoverCheck  = ui.checkbox(L"接管当前会话连接", IdTakeoverCheck, 536, 214, 180, 24, cur.sessionTakeover);
+            st->distilledCheck = ui.checkbox(L"Klein 16步蒸馏 (CFG=1)", IdDistilledCheck, 16, 246, 198, 24, cur.distilledPreset);
+            st->offloadCheck   = ui.checkbox(L"低显存 CPU 卸载", IdOffloadCheck, 222, 246, 152, 24, cur.offloadToCpu);
+            st->faCheck        = ui.checkbox(L"Flash Attention", IdFaCheck, 382, 246, 146, 24, cur.diffusionFa);
+            st->takeoverCheck  = ui.checkbox(L"接管当前会话连接", IdTakeoverCheck, 536, 246, 180, 24, cur.sessionTakeover);
 
-            ui.label(L"sd-server 运行日志：", 16, 248, 200, 20);
-            st->autoRefreshCheck = ui.checkbox(L"自动刷新日志", IdAutoRefreshChk, 558, 244, 120, 24, cur.autoRefreshLog);
-            ui.button(L"刷新日志", IdRefreshLogBtn, 686, 244, 78, 24);
-            st->logBox = ui.multilineEdit(IdLogViewer, 16, 272, 748, 194, "", true);
+            ui.label(L"sd-server 运行日志：", 16, 280, 200, 20);
+            st->autoRefreshCheck = ui.checkbox(L"自动刷新日志", IdAutoRefreshChk, 558, 276, 120, 24, cur.autoRefreshLog);
+            ui.button(L"刷新日志", IdRefreshLogBtn, 686, 276, 78, 24);
+            st->logBox = ui.multilineEdit(IdLogViewer, 16, 304, 748, 194, "", true);
 
-            st->statusLabel = ui.label(L"", 16, 476, 748, 22);
-            st->startBtn = ui.button(L"启动引擎并接管", IdStartSrvBtn, 290, 506, 136, 34, true);
-            st->stopBtn  = ui.button(L"停止并释放显存", IdStopSrvBtn, 434, 506, 132, 34);
-            st->saveBtn  = ui.button(L"仅保存设置", IdSaveCfgBtn, 574, 506, 102, 34);
-            ui.button(L"关闭", IdClosePanelBtn, 684, 506, 80, 34);
+            st->statusLabel = ui.label(L"", 16, 508, 748, 22);
+            st->startBtn = ui.button(L"启动引擎并接管", IdStartSrvBtn, 290, 538, 136, 34, true);
+            st->stopBtn  = ui.button(L"停止并释放显存", IdStopSrvBtn, 434, 538, 132, 34);
+            st->saveBtn  = ui.button(L"仅保存设置", IdSaveCfgBtn, 574, 538, 102, 34);
+            ui.button(L"关闭", IdClosePanelBtn, 684, 538, 80, 34);
 
             ui.applyFont(st->font);
             st->refreshStatusAndLog(true, true);
@@ -1270,6 +1487,19 @@ struct LocalFlux3KleinPanel {
             if (id == IdPickDiffBtn)  { pickToEdit(st->diffEdit, false, L"选择 FLUX.3 Image Klein / Base 扩散模型"); return 0; }
             if (id == IdPickVaeBtn)   { pickToEdit(st->vaeEdit, false, L"选择 FLUX.2 VAE 权重"); return 0; }
             if (id == IdPickLlmBtn)   { pickToEdit(st->llmEdit, false, L"选择 Qwen3-VL-4B 文本编码器"); return 0; }
+
+            if (id == IdPickLoraBtn) {
+                if (auto p = pk::pickSinglePath(w, false, false, L"选择 LoRA 权重文件 (.safetensors)")) {
+                    std::string curTxt = pk::trimAscii(pk::getWindowTextUtf8(st->loraEdit));
+                    std::string added = pk::wideToUtf8(p->wstring()) + ":1.0";
+                    pk::setWindowTextUtf8(st->loraEdit, curTxt.empty() ? added : (curTxt + "; " + added));
+                }
+                return 0;
+            }
+            if (id == IdClearLoraBtn) {
+                pk::setWindowTextUtf8(st->loraEdit, "");
+                return 0;
+            }
 
             if (id == IdScanDirBtn) {
                 try {
@@ -1392,7 +1622,7 @@ int32_t MEMESTUDIO_CALL abiInvokeCommand(
             auto* pctx = new PanelT{self};
             if (self->host.raw()->open_panel(
                     self->host.raw()->host_ctx, "flux3-klein", ownerHwnd,
-                    780, 556, "FLUX.3 Image Klein 本地绘图配置",
+                    780, 588, "FLUX.3 Image Klein 本地绘图配置",
                     PanelT::wndProc, pctx, PanelT::onDestroy) != 0) {
                 delete pctx;
                 throw pk::PluginError("无法打开 FLUX.3 Image Klein 本地绘图面板");

@@ -1,3 +1,4 @@
+#include <cmath>
 #include "memestudio_plugin_test_harness.hpp"
 #include <iostream>
 
@@ -126,6 +127,95 @@ int wmain(int argc, wchar_t** argv) {
             std::cerr << "Unexpected cold-restart state: " << restartSt.dump() << "\n";
             return 1;
         }
+
+        // LoRA mounting verification: multi-LoRA `path:weight` parsing, relative path resolution, structured `lora` payload & persistence
+        {
+            auto loraDir = env.sandboxDir / L"loras";
+            pk::fs::create_directories(loraDir / L"styles");
+            pk::writeFileAtomic(loraDir / L"styles" / L"anime_style_lora.safetensors", std::vector<uint8_t>{'L','O','R','A'});
+            pk::writeFileAtomic(loraDir / L"detail_adapter.safetensors", std::vector<uint8_t>{'L','O','R','A'});
+
+            // inspect-models must classify LoRA safetensors into lora_candidates (not diffusion_candidates)
+            Json loraScanArgs{{"model_directory", pk::wideToUtf8(loraDir.wstring())}};
+            if (plugin.desc->invoke_command(plugin.instance, "inspect-models", loraScanArgs.dump().c_str(), nullptr, nullptr, &outRes, &outErr) != 0) {
+                std::cerr << "LoRA inspect-models failed: " << helper.consumeBytesToString(outErr) << "\n";
+                return 1;
+            }
+            Json loraScan = Json::parse(helper.consumeBytesToString(outRes));
+            if (loraScan.at("lora_candidates").size() != 1) {
+                std::cerr << "Expected 1 lora_candidate, got: " << loraScan.dump() << "\n";
+                return 1;
+            }
+
+            std::string spec = pk::wideToUtf8((loraDir / L"styles" / L"anime_style_lora.safetensors").wstring()) + ":0.75; " +
+                               pk::wideToUtf8((loraDir / L"detail_adapter.safetensors").wstring()) + ":1.0";
+            Json loraCfg{
+                {"lora_dir", ""},
+                {"lora_spec", spec},
+                {"port", 18244},
+                {"session_takeover", true}
+            };
+            if (plugin.desc->invoke_command(plugin.instance, "configure", loraCfg.dump().c_str(), nullptr, nullptr, &outRes, &outErr) != 0) {
+                std::cerr << "LoRA configure failed: " << helper.consumeBytesToString(outErr) << "\n";
+                return 1;
+            }
+            Json loraCfgOut = Json::parse(helper.consumeBytesToString(outRes));
+            if (loraCfgOut.at("loras").size() != 2) {
+                std::cerr << "Expected 2 parsed loras, got: " << loraCfgOut.dump() << "\n";
+                return 1;
+            }
+
+            bool sawStructuredLora = false;
+            static constexpr uint8_t kLoraPng[] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+            env.httpHandler = [&](const Json& hSpec, std::string_view reqBody) -> meme::test_harness::MockHttpExchange {
+                std::string url = hSpec.at("url").get<std::string>();
+                if (url == "http://127.0.0.1:18244/sdcpp/v1/img_gen") {
+                    auto bj = Json::parse(reqBody);
+                    if (!bj.contains("lora") || !bj["lora"].is_array() || bj["lora"].size() != 2) {
+                        throw pk::PluginError("Expected structured lora array of size 2: " + std::string(reqBody));
+                    }
+                    std::string p0 = bj["lora"][0].at("path").get<std::string>();
+                    double m0 = bj["lora"][0].at("multiplier").get<double>();
+                    std::string p1 = bj["lora"][1].at("path").get<std::string>();
+                    if (p0 != "styles/anime_style_lora.safetensors" || std::abs(m0 - 0.75) > 1e-3 ||
+                        p1 != "detail_adapter.safetensors") {
+                        throw pk::PluginError("Unexpected relative lora entries: " + bj["lora"].dump());
+                    }
+                    sawStructuredLora = true;
+                    return {200, false, R"({"id":"lora_job_1"})", {}};
+                }
+                if (url == "http://127.0.0.1:18244/sdcpp/v1/jobs/lora_job_1") {
+                    std::string b64 = pk::base64Encode(kLoraPng);
+                    Json imgItem = Json::object();
+                    imgItem["b64_json"] = b64;
+                    Json resObj = Json::object();
+                    resObj["images"] = Json::array({imgItem});
+                    Json jobObj = Json::object();
+                    jobObj["status"] = "completed";
+                    jobObj["result"] = resObj;
+                    return {200, false, jobObj.dump(), {}};
+                }
+                throw pk::PluginError("Unexpected LoRA test URL: " + url);
+            };
+
+            if (plugin.desc->intercept_image_api(
+                    plugin.instance, "generate", R"({"size":"512x512"})", R"({"prompt":"lora style test"})",
+                    nullptr, 0, nullptr, nullptr, nullptr, &outRes, &outErr) != 0 || !sawStructuredLora) {
+                std::cerr << "LoRA generate failed: " << helper.consumeBytesToString(outErr) << "\n";
+                return 1;
+            }
+            helper.consumeBytesToVec(outRes);
+
+            // Verify LoRA list persists across cold restart
+            meme::test_harness::LoadedPluginUnderTest restartedLora(argv[1], env);
+            restartedLora.desc->invoke_command(restartedLora.instance, "status", "{}", nullptr, nullptr, &outRes, &outErr);
+            Json stLora = Json::parse(helper.consumeBytesToString(outRes));
+            if (stLora.at("loras").size() != 2) {
+                std::cerr << "LoRA config did not persist across restart: " << stLora.dump() << "\n";
+                return 1;
+            }
+        }
+
         if (pk::fs::exists(pk::fs::path(argv[1]) / L"flux3-klein-config.json")) {
             std::cerr << "Plugin polluted its installation directory!\n";
             return 1;
