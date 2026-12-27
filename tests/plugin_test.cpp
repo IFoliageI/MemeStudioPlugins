@@ -4,50 +4,231 @@
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 1;
     try {
+        using Json = nlohmann::json;
+        namespace pk = meme::plugin_kit;
+
         meme::test_harness::MockPluginHostEnv env;
         meme::test_harness::LoadedPluginUnderTest plugin(argv[1], env);
-        meme::plugin_kit::HostClient helper(&env.table, plugin.desc->id);
+        pk::HostClient helper(&env.table, plugin.desc->id);
 
-        // 1. GUI panel creation check: MUST create real Win32 child controls (never blank!)
-        MemeStudioBytesV2 cmdRes{};
-        MemeStudioBytesV2 outErr{};
-        if (plugin.desc->invoke_command(plugin.instance, "configure", "{}", nullptr, nullptr, &cmdRes, &outErr) != 0) {
-            std::cerr << "Open configure panel failed: " << helper.consumeBytesToString(outErr) << "\n";
+        // 0. Verify GUI panel populates all Krea 2 controls & log viewer
+        MemeStudioBytesV2 guiRes{}, guiErr{};
+        if (plugin.desc->invoke_command(plugin.instance, "open-panel", "{}", nullptr, nullptr, &guiRes, &guiErr) != 0 ||
+            env.lastOpenedPanelChildCount < 28) {
+            std::cerr << "local krea2 panel blank! children=" << env.lastOpenedPanelChildCount << "\n";
             return 1;
         }
-        helper.consumeBytesToString(cmdRes);
-        if (env.lastOpenedPanelChildCount < 5) {
-            std::cerr << "Panel opened blank! Child control count = " << env.lastOpenedPanelChildCount << "\n";
+        helper.consumeBytesToString(guiRes);
+
+        // 0b. Verify declarative UI schema
+        MemeStudioBytesV2 schemaRes{}, schemaErr{};
+        if (plugin.desc->invoke_command(plugin.instance, MEMESTUDIO_CMD_UI_SCHEMA, "{}", nullptr, nullptr, &schemaRes, &schemaErr) != 0) {
+            std::cerr << "get-ui-schema failed: " << helper.consumeBytesToString(schemaErr) << "\n";
+            return 1;
+        }
+        Json schema = Json::parse(helper.consumeBytesToString(schemaRes));
+        if (schema.at("plugin_id") != "memestudio.krea2" || schema.at("sections").size() < 12) {
+            std::cerr << "Unexpected declarative UI schema: " << schema.dump() << "\n";
             return 1;
         }
 
-        // 2. Default prompt transformation appends consistency suffix
-        MemeStudioBytesV2 outPrompt{};
-        int32_t rc = plugin.desc->transform_prompt(plugin.instance, "{}", "Base prompt.", &outPrompt, &outErr);
-        std::string transformed = helper.consumeBytesToString(outPrompt);
+        // 1. Verify GGUF/Safetensors auto-scan
+        auto modelDir = env.sandboxDir / L"models";
+        pk::fs::create_directories(modelDir);
+
+        std::vector<uint8_t> validGguf{
+            'G','G','U','F', 3,0,0,0,
+            0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0
+        };
+        pk::writeFileAtomic(modelDir / L"Krea-2-Turbo-Q4_K_M.gguf", validGguf);
+
+        std::vector<uint8_t> qwen3Gguf{
+            'G','G','U','F', 3,0,0,0,
+            0,0,0,0,0,0,0,0,
+            1,0,0,0,0,0,0,0,
+            20,0,0,0,0,0,0,0,
+            'g','e','n','e','r','a','l','.','a','r','c','h','i','t','e','c','t','u','r','e',
+            8,0,0,0,
+            5,0,0,0,0,0,0,0,
+            'q','w','e','n','3'
+        };
+        pk::writeFileAtomic(modelDir / L"encoder_vl.gguf", qwen3Gguf);
+        pk::writeFileAtomic(modelDir / L"mmproj-Qwen3-VL-4B-F16.gguf", validGguf);
+
+        std::vector<uint8_t> dummyVae{'S','F','T',0};
+        pk::writeFileAtomic(modelDir / L"wan_2.1_vae.safetensors", dummyVae);
+
+        std::vector<uint8_t> corruptGguf{'B','R','O','K','E','N'};
+        pk::writeFileAtomic(modelDir / L"partial_krea.gguf", corruptGguf);
+
+        MemeStudioBytesV2 outRes{}, outErr{};
+        Json inspectArgs{{"model_directory", pk::wideToUtf8(modelDir.wstring())}};
+        if (plugin.desc->invoke_command(plugin.instance, "inspect-models", inspectArgs.dump().c_str(), nullptr, nullptr, &outRes, &outErr) != 0) {
+            std::cerr << "inspect-models failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        Json inspectRes = Json::parse(helper.consumeBytesToString(outRes));
+        if (inspectRes.at("diffusion_candidates").size() != 1 ||
+            inspectRes.at("llm_candidates").size() != 1 ||
+            inspectRes.at("vae_candidates").size() != 1 ||
+            inspectRes.at("mmproj_candidates").size() != 1 ||
+            inspectRes.at("skipped_corrupt_files").size() != 1 ||
+            inspectRes.at("recommend_turbo") != true) {
+            std::cerr << "Unexpected Krea 2 scan report: " << inspectRes.dump() << "\n";
+            return 1;
+        }
+
+        // 2. Verify configure, endpoint override, and 16px size validation
+        Json cfgArgs{
+            {"diffusion_model", pk::wideToUtf8((modelDir / L"Krea-2-Turbo-Q4_K_M.gguf").wstring())},
+            {"vae", pk::wideToUtf8((modelDir / L"wan_2.1_vae.safetensors").wstring())},
+            {"llm", pk::wideToUtf8((modelDir / L"encoder_vl.gguf").wstring())},
+            {"port", 18196},
+            {"strength", 0.65},
+            {"session_takeover", true}
+        };
+        if (plugin.desc->invoke_command(plugin.instance, "configure", cfgArgs.dump().c_str(), nullptr, nullptr, &outRes, &outErr) != 0) {
+            std::cerr << "configure failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        helper.consumeBytesToString(outRes);
+
+        if (env.lastEndpointOverride.is_null() || env.lastEndpointOverride.at("base_url") != "http://127.0.0.1:18196/v1") {
+            std::cerr << "Expected endpoint override on port 18196\n";
+            return 1;
+        }
+
+        if (plugin.desc->intercept_image_api(
+                plugin.instance, "generate", R"({"size":"520x520"})", R"({"prompt":"test"})",
+                nullptr, 0, nullptr, nullptr, nullptr, &outRes, &outErr) == 0) {
+            std::cerr << "Expected non-16-multiple size to fail!\n";
+            return 1;
+        }
         helper.consumeBytesToString(outErr);
-        if (rc != 0 || transformed.find("Base prompt.") == std::string::npos ||
-            transformed.find("Maintain consistent character identity") == std::string::npos) {
-            std::cerr << "Unexpected default transform output: " << transformed << "\n";
+
+        // 3. Turbo txt2img (8 steps, CFG 1.0) + preview
+        static constexpr uint8_t kPng[] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+        int pollCalls = 0;
+        env.httpHandler = [&](const Json& spec, std::string_view reqBody) -> meme::test_harness::MockHttpExchange {
+            std::string url = spec.at("url").get<std::string>();
+            if (url == "http://127.0.0.1:18196/sdcpp/v1/img_gen") {
+                auto bj = Json::parse(reqBody);
+                if (bj.at("width") != 512 || bj.at("height") != 512 ||
+                    bj.at("sample_params").at("sample_steps") != 8 ||
+                    bj.at("sample_params").at("guidance").at("txt_cfg") != 1.0 ||
+                    bj.contains("init_image") || bj.contains("ref_images")) {
+                    throw pk::PluginError("Unexpected Krea 2 Turbo txt2img payload: " + std::string(reqBody));
+                }
+                return {200, false, R"({"id":"kjob_1"})", {}};
+            }
+            if (url == "http://127.0.0.1:18196/sdcpp/v1/jobs/kjob_1") {
+                ++pollCalls;
+                std::string b64 = pk::base64Encode(kPng);
+                if (pollCalls == 1) {
+                    return {200, false, Json{{"status", "running"}, {"preview", {{"b64_json", b64}}}}.dump(), {}};
+                }
+                return {200, false, Json{
+                    {"status", "completed"},
+                    {"result", {{"images", Json::array({{{"b64_json", b64}}})}}}
+                }.dump(), {}};
+            }
+            throw pk::PluginError("Unexpected URL: " + url);
+        };
+
+        int previewHits = 0;
+        if (plugin.desc->intercept_image_api(
+                plugin.instance, "generate", R"({"size":"512x512","stream":true})", R"({"prompt":"cute cat"})",
+                nullptr, 0, nullptr,
+                [](void* u, const uint8_t*, size_t, int32_t) { ++(*static_cast<int*>(u)); },
+                &previewHits, &outRes, &outErr) != 0) {
+            std::cerr << "Krea 2 Turbo txt2img failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        helper.consumeBytesToVec(outRes);
+        if (pollCalls != 2 || previewHits != 1) {
+            std::cerr << "Expected 2 polls and 1 preview\n";
             return 1;
         }
 
-        // 3. Configure custom suffix & verify second instance persistence
-        rc = plugin.desc->invoke_command(
-            plugin.instance, "configure", R"({"enabled":true,"suffix":"Custom Studio Tag"})",
-            nullptr, nullptr, &cmdRes, &outErr);
-        auto resJson = nlohmann::json::parse(helper.consumeBytesToString(cmdRes));
-        if (rc != 0 || resJson.at("suffix") != "Custom Studio Tag") {
+        // 4. Raw mode img2img (no mmproj -> init_image + strength)
+        Json rawCfg{{"turbo", false}, {"steps", 20}, {"cfg_scale", 3.5}, {"auto_refresh_log", false}, {"session_takeover", true}};
+        plugin.desc->invoke_command(plugin.instance, "configure", rawCfg.dump().c_str(), nullptr, nullptr, &outRes, &outErr);
+        helper.consumeBytesToString(outRes);
+
+        env.httpHandler = [&](const Json& spec, std::string_view reqBody) -> meme::test_harness::MockHttpExchange {
+            std::string url = spec.at("url").get<std::string>();
+            if (url == "http://127.0.0.1:18196/sdcpp/v1/img_gen") {
+                auto bj = Json::parse(reqBody);
+                if (bj.at("sample_params").at("sample_steps") != 20 ||
+                    bj.at("sample_params").at("guidance").at("txt_cfg") != 3.5 ||
+                    !bj.contains("init_image") ||
+                    bj.at("strength").get<double>() < 0.64 || bj.at("strength").get<double>() > 0.66) {
+                    throw pk::PluginError("Unexpected Krea 2 Raw img2img payload: " + std::string(reqBody));
+                }
+                return {200, false, R"({"id":"kjob_2"})", {}};
+            }
+            if (url == "http://127.0.0.1:18196/sdcpp/v1/jobs/kjob_2") {
+                std::string b64 = pk::base64Encode(kPng);
+                return {200, false, Json{{"status", "completed"}, {"result", {{"images", Json::array({{{"b64_json", b64}}})}}}}.dump(), {}};
+            }
+            throw pk::PluginError("Unexpected URL: " + url);
+        };
+        MemeStudioBytesV2 initUpload{const_cast<uint8_t*>(kPng), sizeof(kPng)};
+        if (plugin.desc->intercept_image_api(
+                plugin.instance, "edit", R"({"size":"768x512"})", R"({"prompt":"refine"})",
+                &initUpload, 1, nullptr, nullptr, nullptr, &outRes, &outErr) != 0) {
+            std::cerr << "Krea 2 img2img failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        helper.consumeBytesToVec(outRes);
+
+        // 5. Structured error object handling + mmproj ref_images mode
+        Json refCfg{{"mmproj", pk::wideToUtf8((modelDir / L"mmproj-Qwen3-VL-4B-F16.gguf").wstring())}, {"session_takeover", true}};
+        plugin.desc->invoke_command(plugin.instance, "configure", refCfg.dump().c_str(), nullptr, nullptr, &outRes, &outErr);
+        helper.consumeBytesToString(outRes);
+
+        env.httpHandler = [&](const Json& spec, std::string_view reqBody) -> meme::test_harness::MockHttpExchange {
+            std::string url = spec.at("url").get<std::string>();
+            if (url == "http://127.0.0.1:18196/sdcpp/v1/img_gen") {
+                auto bj = Json::parse(reqBody);
+                if (!bj.contains("ref_images") || bj.at("ref_images").size() != 1 || bj.contains("init_image")) {
+                    throw pk::PluginError("Expected ref_images when mmproj is set: " + std::string(reqBody));
+                }
+                return {200, false, R"({"id":"kjob_3"})", {}};
+            }
+            if (url == "http://127.0.0.1:18196/sdcpp/v1/jobs/kjob_3") {
+                return {200, false, R"({"status":"failed","error":{"code":"out_of_memory","message":"VRAM exhausted"}})", {}};
+            }
+            throw pk::PluginError("Unexpected URL: " + url);
+        };
+        if (plugin.desc->intercept_image_api(
+                plugin.instance, "edit", R"({"size":"512x512"})", R"({"prompt":"edit ref"})",
+                &initUpload, 1, nullptr, nullptr, nullptr, &outRes, &outErr) == 0) {
+            std::cerr << "Expected structured failure to return error\n";
+            return 1;
+        }
+        std::string structuredErr = helper.consumeBytesToString(outErr);
+        if (structuredErr.find("VRAM exhausted") == std::string::npos) {
+            std::cerr << "Expected structured error message, got: " << structuredErr << "\n";
             return 1;
         }
 
-        meme::test_harness::LoadedPluginUnderTest secondInstance(argv[1], env);
-        rc = secondInstance.desc->transform_prompt(secondInstance.instance, "{}", "Hello.", &outPrompt, &outErr);
-        if (rc != 0 || helper.consumeBytesToString(outPrompt) != "Hello.\nCustom Studio Tag") {
+        // 6. Cold-restart safety & AppData isolation
+        meme::test_harness::LoadedPluginUnderTest restarted(argv[1], env);
+        restarted.desc->invoke_command(restarted.instance, "status", "{}", nullptr, nullptr, &outRes, &outErr);
+        Json restartSt = Json::parse(helper.consumeBytesToString(outRes));
+        if (restartSt.at("session_takeover") != false || restartSt.at("auto_refresh_log") != false) {
+            std::cerr << "Unexpected cold-restart state: " << restartSt.dump() << "\n";
             return 1;
         }
 
-        std::cout << "memestudio.example ABI v2 & GUI panel tests passed (children=" << env.lastOpenedPanelChildCount << ").\n";
+        if (pk::fs::exists(pk::fs::path(argv[1]) / L"krea2-config.json")) {
+            std::cerr << "Plugin polluted its installation directory!\n";
+            return 1;
+        }
+
+        std::cout << "memestudio.krea2 tests passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[FAIL] " << e.what() << "\n";
