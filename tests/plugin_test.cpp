@@ -4,50 +4,134 @@
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 1;
     try {
+        using Json = nlohmann::json;
+        namespace pk = meme::plugin_kit;
+
         meme::test_harness::MockPluginHostEnv env;
         meme::test_harness::LoadedPluginUnderTest plugin(argv[1], env);
-        meme::plugin_kit::HostClient helper(&env.table, plugin.desc->id);
+        pk::HostClient helper(&env.table, plugin.desc->id);
 
-        // 1. GUI panel creation check: MUST create real Win32 child controls (never blank!)
-        MemeStudioBytesV2 cmdRes{};
-        MemeStudioBytesV2 outErr{};
-        if (plugin.desc->invoke_command(plugin.instance, "configure", "{}", nullptr, nullptr, &cmdRes, &outErr) != 0) {
-            std::cerr << "Open configure panel failed: " << helper.consumeBytesToString(outErr) << "\n";
+        // 0. Verify GUI panel populates all FLUX.3 Klein controls & log viewer
+        MemeStudioBytesV2 guiRes{}, guiErr{};
+        if (plugin.desc->invoke_command(plugin.instance, "open-panel", "{}", nullptr, nullptr, &guiRes, &guiErr) != 0 ||
+            env.lastOpenedPanelChildCount < 24) {
+            std::cerr << "local flux3-klein panel blank! children=" << env.lastOpenedPanelChildCount << "\n";
             return 1;
         }
-        helper.consumeBytesToString(cmdRes);
-        if (env.lastOpenedPanelChildCount < 5) {
-            std::cerr << "Panel opened blank! Child control count = " << env.lastOpenedPanelChildCount << "\n";
+        helper.consumeBytesToString(guiRes);
+
+        // 0b. Verify declarative UI schema
+        MemeStudioBytesV2 schemaRes{}, schemaErr{};
+        if (plugin.desc->invoke_command(plugin.instance, MEMESTUDIO_CMD_UI_SCHEMA, "{}", nullptr, nullptr, &schemaRes, &schemaErr) != 0) {
+            std::cerr << "get-ui-schema failed: " << helper.consumeBytesToString(schemaErr) << "\n";
+            return 1;
+        }
+        Json schema = Json::parse(helper.consumeBytesToString(schemaRes));
+        if (schema.at("plugin_id") != "memestudio.flux3-klein" || schema.at("sections").size() < 11) {
+            std::cerr << "Unexpected declarative UI schema: " << schema.dump() << "\n";
             return 1;
         }
 
-        // 2. Default prompt transformation appends consistency suffix
-        MemeStudioBytesV2 outPrompt{};
-        int32_t rc = plugin.desc->transform_prompt(plugin.instance, "{}", "Base prompt.", &outPrompt, &outErr);
-        std::string transformed = helper.consumeBytesToString(outPrompt);
+        // 1. Verify 3-component scan + corrupt GGUF skip
+        auto modelDir = env.sandboxDir / L"models";
+        pk::fs::create_directories(modelDir);
+
+        std::vector<uint8_t> validGguf{
+            'G','G','U','F', 3,0,0,0,
+            0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0
+        };
+        pk::writeFileAtomic(modelDir / L"flux-3-image-klein-Q4_K_M.gguf", validGguf);
+        pk::writeFileAtomic(modelDir / L"Qwen3-VL-4B-Instruct-Q4_K_M.gguf", validGguf);
+        pk::writeFileAtomic(modelDir / L"flux2_ae.safetensors", std::vector<uint8_t>{'S','F','T',0});
+        pk::writeFileAtomic(modelDir / L"broken.gguf", std::vector<uint8_t>{'B','A','D'});
+
+        MemeStudioBytesV2 outRes{}, outErr{};
+        Json inspectArgs{{"model_directory", pk::wideToUtf8(modelDir.wstring())}};
+        if (plugin.desc->invoke_command(plugin.instance, "inspect-models", inspectArgs.dump().c_str(), nullptr, nullptr, &outRes, &outErr) != 0) {
+            std::cerr << "inspect-models failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        Json inspectRes = Json::parse(helper.consumeBytesToString(outRes));
+        if (inspectRes.at("diffusion_candidates").size() != 1 ||
+            inspectRes.at("vae_candidates").size() != 1 ||
+            inspectRes.at("llm_candidates").size() != 1 ||
+            inspectRes.at("skipped_corrupt_files").size() != 1 ||
+            inspectRes.at("recommend_distilled") != true) {
+            std::cerr << "Unexpected FLUX.3 Klein scan report: " << inspectRes.dump() << "\n";
+            return 1;
+        }
+
+        // 2. Verify configure, endpoint override, and 16px validation
+        Json cfgArgs{
+            {"diffusion_model", pk::wideToUtf8((modelDir / L"flux-3-image-klein-Q4_K_M.gguf").wstring())},
+            {"vae", pk::wideToUtf8((modelDir / L"flux2_ae.safetensors").wstring())},
+            {"llm", pk::wideToUtf8((modelDir / L"Qwen3-VL-4B-Instruct-Q4_K_M.gguf").wstring())},
+            {"port", 18199},
+            {"session_takeover", true}
+        };
+        if (plugin.desc->invoke_command(plugin.instance, "configure", cfgArgs.dump().c_str(), nullptr, nullptr, &outRes, &outErr) != 0) {
+            std::cerr << "configure failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        helper.consumeBytesToString(outRes);
+
+        if (plugin.desc->intercept_image_api(
+                plugin.instance, "generate", R"({"size":"520x520"})", R"({"prompt":"test"})",
+                nullptr, 0, nullptr, nullptr, nullptr, &outRes, &outErr) == 0) {
+            std::cerr << "Expected non-16-multiple size to fail!\n";
+            return 1;
+        }
         helper.consumeBytesToString(outErr);
-        if (rc != 0 || transformed.find("Base prompt.") == std::string::npos ||
-            transformed.find("Maintain consistent character identity") == std::string::npos) {
-            std::cerr << "Unexpected default transform output: " << transformed << "\n";
+
+        // 3. Verify Distilled Klein (16 steps, CFG 1.0) + native multi-ref editing (up to 10 refs)
+        static constexpr uint8_t kPng[] = {0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A};
+        env.httpHandler = [&](const Json& spec, std::string_view reqBody) -> meme::test_harness::MockHttpExchange {
+            std::string url = spec.at("url").get<std::string>();
+            if (url == "http://127.0.0.1:18199/sdcpp/v1/img_gen") {
+                auto bj = Json::parse(reqBody);
+                if (bj.at("width") != 768 || bj.at("height") != 512 ||
+                    bj.at("sample_params").at("sample_steps") != 16 ||
+                    bj.at("sample_params").at("guidance").at("txt_cfg") != 1.0 ||
+                    bj.at("ref_images").size() != 3) {
+                    throw pk::PluginError("Unexpected FLUX.3 Klein payload: " + std::string(reqBody));
+                }
+                return {200, false, R"({"id":"f3job_1"})", {}};
+            }
+            if (url == "http://127.0.0.1:18199/sdcpp/v1/jobs/f3job_1") {
+                std::string b64 = pk::base64Encode(kPng);
+                return {200, false, Json{{"status", "completed"}, {"result", {{"images", Json::array({{{"b64_json", b64}}})}}}}.dump(), {}};
+            }
+            throw pk::PluginError("Unexpected URL: " + url);
+        };
+
+        MemeStudioBytesV2 refs[3]{
+            {const_cast<uint8_t*>(kPng), sizeof(kPng)},
+            {const_cast<uint8_t*>(kPng), sizeof(kPng)},
+            {const_cast<uint8_t*>(kPng), sizeof(kPng)}
+        };
+        if (plugin.desc->intercept_image_api(
+                plugin.instance, "edit", R"({"size":"768x512"})", R"({"prompt":"combine references"})",
+                refs, 3, nullptr, nullptr, nullptr, &outRes, &outErr) != 0) {
+            std::cerr << "FLUX.3 Klein multi-ref edit failed: " << helper.consumeBytesToString(outErr) << "\n";
+            return 1;
+        }
+        helper.consumeBytesToVec(outRes);
+
+        // 4. Cold-restart safety & AppData isolation
+        meme::test_harness::LoadedPluginUnderTest restarted(argv[1], env);
+        restarted.desc->invoke_command(restarted.instance, "status", "{}", nullptr, nullptr, &outRes, &outErr);
+        Json restartSt = Json::parse(helper.consumeBytesToString(outRes));
+        if (restartSt.at("session_takeover") != false || restartSt.at("distilled") != true) {
+            std::cerr << "Unexpected cold-restart state: " << restartSt.dump() << "\n";
+            return 1;
+        }
+        if (pk::fs::exists(pk::fs::path(argv[1]) / L"flux3-klein-config.json")) {
+            std::cerr << "Plugin polluted its installation directory!\n";
             return 1;
         }
 
-        // 3. Configure custom suffix & verify second instance persistence
-        rc = plugin.desc->invoke_command(
-            plugin.instance, "configure", R"({"enabled":true,"suffix":"Custom Studio Tag"})",
-            nullptr, nullptr, &cmdRes, &outErr);
-        auto resJson = nlohmann::json::parse(helper.consumeBytesToString(cmdRes));
-        if (rc != 0 || resJson.at("suffix") != "Custom Studio Tag") {
-            return 1;
-        }
-
-        meme::test_harness::LoadedPluginUnderTest secondInstance(argv[1], env);
-        rc = secondInstance.desc->transform_prompt(secondInstance.instance, "{}", "Hello.", &outPrompt, &outErr);
-        if (rc != 0 || helper.consumeBytesToString(outPrompt) != "Hello.\nCustom Studio Tag") {
-            return 1;
-        }
-
-        std::cout << "memestudio.example ABI v2 & GUI panel tests passed (children=" << env.lastOpenedPanelChildCount << ").\n";
+        std::cout << "memestudio.flux3-klein tests passed.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[FAIL] " << e.what() << "\n";
