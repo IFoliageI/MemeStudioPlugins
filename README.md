@@ -1,32 +1,26 @@
-# MemeStudioPlugins — MemeStudio 插件开发模板与官方扩展插件集
+# MiniMax-H3-Image 本地绘图插件 (`memestudio.minimax-h3-image`)
 
-本仓库承载 **MemeStudio**（C ABI v2）的标准插件开发脚手架（`main` 主分支）以及从 `main` 同源派生的全部独立扩展插件分支。
+本插件以原生 C++20 直接托管 `stable-diffusion.cpp` 的 `sd-server.exe` 进程，为 `MemeStudio` 提供基于 **MiniMax-H3-Image** 的本地离线文生图与原生多参考图编辑（最多 16 张参考图，支持 `<Picture 1>`、`<Picture 2>` 编号）能力，无需 Python 运行时。
 
-> **职责边界说明**：核心创作工作流（**表情角色替换**、**提示词生图**、**局部精修与提示词修图**）已原生内置于 `MemeStudio` 主程序与 `MemeStudioEngine.dll` 中，开箱即用；本仓库专注于提供可按需选装的批处理矩阵、外部超分滤镜、多渠道网关、本地推理引擎与自动化桥接插件。
+## 所需模型组件
 
-## 分支导航
+根据 [stable-diffusion.cpp MiniMax-H3-Image 官方文档](https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/minimax_h3_image.md)，需要以下组件：
 
-| 分支名称 | 插件 ID | 功能定位 |
-| :--- | :--- | :--- |
-| **`main`** *(开发模板基线)* | `memestudio.example` | **C ABI v2 插件标准模板与共享 SDK / CMake / CI 基线**（演示实例隔离状态、提示词增强钩子与设置面板） |
-| `plugin-batch-convert` | `memestudio.batch-convert` | 多张源表情 × 多张角色参考图组合批量转换工作台（支持 $X\times 1$、$1\times Y$ 单图多角色及 $X\times Y$ 矩阵生成） |
-| `plugin-waifu2x` | `memestudio.waifu2x` | 调用本地 `waifu2x-ncnn-vulkan` 对输入素材或生成成品执行单进程整批超分放大与降噪 |
-| `plugin-api-parameter-test` | `memestudio.api-parameter-test` | 自动检测目标接口对上传字段、画质、尺寸、格式及流式返回的支持情况并导出脱敏报告 |
-| `plugin-api-load-balancing` | `memestudio.api-load-balancing` | 多接口渠道权重/成本调度、异常自动故障转移与同提示词多渠道横向出图对比 |
-| `plugin-qwen-image` | `memestudio.qwen-image` | 原生托管 `stable-diffusion.cpp` (`sd-server.exe`) 运行本地 GGUF 模型，非破坏性临时接管会话连接 |
-| `plugin-deepseek-harness` | `memestudio.deepseek-harness` | 同账户 SDDL 权限保护的本地命名管道服务，支持操作白名单、日配额管控与客户端扩展包 |
+1. **扩散模型 (`--diffusion-model`)**：MiniMax-H3-Image 6 步 PDD 单文件权重（如 `MiniMax-H3-Image-UD-Q4_K_XL.gguf` / `minimax_h3_image_pruned_bf16.safetensors` / INT8 ConvRot）。
+2. **专用 2D VAE (`--vae`)**：`minimax_h3_image_vae_fp16.safetensors`（需使用图像专用 VAE，不可混用视频 VAE）。
+3. **文本编码器 (`--llm`)**：支持三种方案任选其一：
+   - 官方 `Qwen3-VL-32B`（`qwen3vl_32b_minimax_h3-*.gguf`）；
+   - 轻量化 `P-H3-Image` 文本编码器（Qwen3-VL-4B 含内置连接器，仅约 5 GB）；
+   - 通用 `Qwen3-VL-4B / 8B` 搭配下方 `--embeddings-connectors` 连接器 / ClipProj 投影矩阵。
+4. **文本连接器 (`--embeddings-connectors`，可选)**：当 `--llm` 使用独立 `Qwen3-VL-4B/8B` 时指定 P-H3 `text_connector` 或 `mmh3-4b/8b-ClipProj` 权重。
+5. **视觉投影 (`--llm_vision`，可选)**：当 `--llm` 不含视觉塔且需要多参考图编辑时指定对应的 `mmproj-*.gguf`。
 
-## 编译与单测（适用于 `main` 及任意 `plugin-*` 分支）
+## 参数与分辨率说明
 
-```powershell
-cmake --preset windows-x64
-cmake --build --preset x64-release
-ctest --preset x64-release --output-on-failure
-```
+- **6 步 PDD 官方预设**：默认启用官方 `euler` + `steps=6` + `CFG=1.0` + 6 步 PDD `custom_sigmas` 调度表。
+- **32px 对齐与推荐画布**：宽高需为 `32` 的整数倍（`256..4096`，最大 2000 万像素）；`auto` 默认采用官方推荐起始尺寸 `2048x2048`，并默认启用 **VAE 分块 (`--vae-tiling`)** 与 **CPU 卸载 (`--offload-to-cpu`)** 降低显存峰值。
 
-编译产出的纯净插件文件夹位于 `out/build/x64/dist/Release/plugins/<plugin-name>/`，将其复制到 `MemeStudio.exe` 同级的 `plugins/` 目录即可在 **插件管理…** 中勾选启用。
+## 架构与数据隔离保证
 
-## 派生新插件与同步 SDK 更新
-
-- **创建新插件分支**：`git checkout -b plugin-my-feature main`，修改 `plugin.json` 与 `src/` 即可直接复用整套构建、测试底座与双架构 CI。
-- **同步公共 SDK 升级**：在目标插件分支执行 `git merge main`。
+- **零安装目录写入**：所有配置文件（`minimax-h3-image-config.json`）与运行日志（`sd-server.log`）统一存放在 `%LOCALAPPDATA%\MemeStudio\plugins\memestudio.minimax-h3-image\`。
+- **冷启动防死端口**：`session_takeover` 落盘时恒写为 `false`，杜绝冷启动或异常退出残留不可达端点。
