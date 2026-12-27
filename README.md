@@ -22,3 +22,8 @@
 - **零安装目录写入**：所有配置文件（`z-image-config.json`）与运行日志（`sd-server.log`）统一存放在 `%LOCALAPPDATA%\MemeStudio\plugins\memestudio.z-image\`，支持安装在只读 `C:\Program Files\` 目录。
 - **冷启动防死端口**：`session_takeover` 落盘时恒写为 `false`，杜绝冷启动或子进程异常退出时残留不可达的本地端点。
 - **容错模型扫描**：目录内若存在下载未完成或损坏的 `.gguf` 文件，扫描器仅跳过该损坏文件并记录于 `skipped_corrupt_files`，不会中断同目录有效模型的识别。
+
+## LoRA 挂载支持
+
+- 支持在面板 **「LoRA 挂载 (可选)」** 中直接添加一个或多个 `.safetensors` LoRA 文件（格式 `路径:权重`，多条以分号 `;` 分隔，例如 `D:\loras\style.safetensors:0.8; D:\loras\edit.safetensors:1.0`），或在 `configure` JSON 中传入结构化 `loras` 数组与可选 `lora_dir`。
+- 启动 `sd-server.exe` 时自动推导公共 `--lora-model-dir`，并在 `/sdcpp/v1/img_gen` 请求中按 `stable-diffusion.cpp` 官方规范发送结构化相对路径 `lora` 数组（避免服务端忽略 prompt 内的 `<lora:...>` 标签）。
